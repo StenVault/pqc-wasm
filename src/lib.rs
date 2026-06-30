@@ -172,7 +172,7 @@ impl MlDsa65KeyPair {
 /// Generate a fresh ML-DSA-65 key pair from 32 random seed bytes.
 #[wasm_bindgen]
 pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
-    use ml_dsa::{B32, KeyGen, MlDsa65};
+    use ml_dsa::{B32, MlDsa65, SigningKey};
     use ml_dsa::signature::Keypair;
 
     // getrandom with the `js` feature routes to crypto.getRandomValues under wasm32
@@ -181,8 +181,8 @@ pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
     let mut seed = B32::from(seed_bytes);
     seed_bytes.zeroize();
 
-    let kp = <MlDsa65 as KeyGen>::from_seed(&seed);
-    let verifying_key = kp.verifying_key().encode()[..].to_vec();
+    let sk = SigningKey::<MlDsa65>::from_seed(&seed);
+    let verifying_key = sk.verifying_key().encode()[..].to_vec();
     let signing_key = seed.as_slice().to_vec();
     seed.zeroize();
 
@@ -195,7 +195,7 @@ pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
 /// Sign `message` with a 32-byte ML-DSA-65 seed, returning a 3309-byte signature.
 #[wasm_bindgen]
 pub fn ml_dsa_65_sign(sk_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, JsError> {
-    use ml_dsa::{B32, ExpandedSigningKey, MlDsa65};
+    use ml_dsa::{B32, MlDsa65, SigningKey};
     use ml_dsa::signature::Signer;
 
     if sk_bytes.len() != 32 {
@@ -207,7 +207,7 @@ pub fn ml_dsa_65_sign(sk_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, JsErro
         .map_err(|_| JsError::new("invalid signing key seed encoding"))?;
     let seed = B32::from(seed_arr);
 
-    let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&seed);
+    let sk = SigningKey::<MlDsa65>::from_seed(&seed);
     let sig = sk.try_sign(message)
         .map_err(|e| JsError::new(&format!("signing failed: {}", e)))?;
 

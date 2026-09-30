@@ -21,6 +21,17 @@ wasm-pack build --target bundler --release --out-dir pkg-bundler
 wasm-pack build --target nodejs  --release --out-dir pkg-nodejs
 ```
 
+## Test
+
+```bash
+cargo test                 # Rust unit tests (native target)
+npm test                   # interop + FIPS 203 input checks, against the pkg-nodejs build
+npm run test:fips203-scan  # every single-byte change of one public key, checked against noble (~2.5 min)
+```
+
+The FIPS 203 tests draw their samples from a seed that is printed in the output.
+`FIPS203_SEED=<n> npm test` replays a run.
+
 ## API
 
 ```typescript
@@ -53,6 +64,21 @@ const signature = await sign(message, sigKp.secretKey)
 const valid = await verify(message, signature, sigKp.publicKey)
 ```
 
+### ML-KEM input errors
+
+`encapsulate` and `decapsulate` reject (the promise throws) on malformed keys:
+
+| Function | Message | Cause |
+|----------|---------|-------|
+| `encapsulate` | `invalid encapsulation key length: expected 1184 bytes` | wrong length |
+| `encapsulate` | `encapsulation key is not canonical` | a 12-bit coefficient of `publicKey[0..1152]` is ≥ 3329 (FIPS 203 §7.2) |
+| `decapsulate` | `invalid decapsulation key length: expected 2400 bytes` | wrong length |
+| `decapsulate` | `invalid ciphertext length: expected 1088 bytes` | wrong length |
+| `decapsulate` | `decapsulation key hash check failed` | SHA3-256 of the public key inside `secretKey` differs from the hash stored after it (FIPS 203 §7.3) |
+
+A corrupted ciphertext does not throw. `decapsulate` returns ML-KEM's
+implicit-rejection secret, which does not match the sender's.
+
 ## Architecture
 
 ```
@@ -82,6 +108,7 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 
 - **Constant-time**: `subtle` crate in Rust, preserved through WASM compilation
 - **Memory zeroing**: `zeroize` crate with `#[derive(ZeroizeOnDrop)]` on all secret-holding structs
+- **FIPS 203 input checks**: `encapsulate` runs the §7.2 modulus check and `decapsulate` the §7.3 hash check before calling `ml-kem`. `ml-kem` 0.2.x skips both: it reduces out-of-range key coefficients mod q and trusts the stored hash.
 - **No audit**: Neither RustCrypto nor this wrapper have been independently audited. RustCrypto is honest about this.
 - **CVE-2026-22705**: Timing side-channel in `ml-dsa` Decompose function, patched in `>= 0.1.0-rc.3` (Barrett reduction).
 - **CVE-2026-24850**: Signature malleability via duplicate hint indices in `ml-dsa`, patched in `>= 0.1.0-rc.4`.

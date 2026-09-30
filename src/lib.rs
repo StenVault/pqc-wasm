@@ -73,26 +73,51 @@ pub fn ml_kem_768_generate() -> MlKem768KeyPair {
 /// Encapsulate a fresh shared secret to a 1184-byte encapsulation key.
 #[wasm_bindgen]
 pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<MlKem768EncapResult, JsError> {
+    encapsulate_768(ek_bytes, &mut rand_core::OsRng).map_err(JsError::new)
+}
+
+// Split from the export so native tests can pin the randomness and read the
+// error: JsError cannot be constructed outside wasm32.
+fn encapsulate_768(
+    ek_bytes: &[u8],
+    rng: &mut impl rand_core::CryptoRngCore,
+) -> Result<MlKem768EncapResult, &'static str> {
     use ml_kem::kem::Encapsulate;
     use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 
     type EK = <MlKem768 as KemCore>::EncapsulationKey;
 
     if ek_bytes.len() != 1184 {
-        return Err(JsError::new("invalid encapsulation key length: expected 1184 bytes"));
+        return Err("invalid encapsulation key length: expected 1184 bytes");
+    }
+    if !ek_is_canonical(ek_bytes) {
+        return Err("encapsulation key is not canonical");
     }
 
     let ek_enc = ml_kem::Encoded::<EK>::from_fn(|i| ek_bytes[i]);
     let ek = EK::from_bytes(&ek_enc);
 
-    let mut rng = rand_core::OsRng;
     let (ct, ss) = ek
-        .encapsulate(&mut rng)
-        .map_err(|_| JsError::new("encapsulation failed"))?;
+        .encapsulate(rng)
+        .map_err(|_| "encapsulation failed")?;
 
     Ok(MlKem768EncapResult {
         ciphertext: ct[..].to_vec(),
         shared_secret: ss[..].to_vec(),
+    })
+}
+
+/// FIPS 203 §7.2 modulus check: every 12-bit coefficient of t̂ = ek[..1152]
+/// must be below q. ml-kem 0.2 reduces them mod q while decoding instead, so
+/// without this one key would have several accepted encodings. The last 32
+/// bytes (rho) are a seed and are not checked. `ek` is public, so the
+/// early exit leaks nothing.
+fn ek_is_canonical(ek_bytes: &[u8]) -> bool {
+    const Q: u16 = 3329;
+    ek_bytes[..1152].chunks_exact(3).all(|b| {
+        let c0 = u16::from(b[0]) | (u16::from(b[1] & 0x0f) << 8);
+        let c1 = u16::from(b[1] >> 4) | (u16::from(b[2]) << 4);
+        c0 < Q && c1 < Q
     })
 }
 
@@ -236,3 +261,6 @@ pub fn ml_dsa_65_verify(vk_bytes: &[u8], message: &[u8], signature: &[u8]) -> Re
 
     Ok(vk.verify(message, &sig).is_ok())
 }
+
+#[cfg(test)]
+mod tests;

@@ -141,6 +141,11 @@ impl MlKem768DecapResult {
 /// Decapsulate a 1088-byte ciphertext with a 2400-byte decapsulation key.
 #[wasm_bindgen]
 pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResult, JsError> {
+    decapsulate_768(dk_bytes, ct_bytes).map_err(JsError::new)
+}
+
+// Split from the export so native tests can read the error.
+fn decapsulate_768(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResult, &'static str> {
     use ml_kem::kem::Decapsulate;
     use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
 
@@ -148,10 +153,13 @@ pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem7
     type CT = ml_kem::Ciphertext<MlKem768>;
 
     if dk_bytes.len() != 2400 {
-        return Err(JsError::new("invalid decapsulation key length: expected 2400 bytes"));
+        return Err("invalid decapsulation key length: expected 2400 bytes");
     }
     if ct_bytes.len() != 1088 {
-        return Err(JsError::new("invalid ciphertext length: expected 1088 bytes"));
+        return Err("invalid ciphertext length: expected 1088 bytes");
+    }
+    if !dk_hash_matches(dk_bytes) {
+        return Err("decapsulation key hash check failed");
     }
 
     let dk_enc = ml_kem::Encoded::<DK>::from_fn(|i| dk_bytes[i]);
@@ -161,11 +169,20 @@ pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem7
 
     let ss = dk
         .decapsulate(&ct)
-        .map_err(|_| JsError::new("decapsulation failed"))?;
+        .map_err(|_| "decapsulation failed")?;
 
     Ok(MlKem768DecapResult {
         shared_secret: ss[..].to_vec(),
     })
+}
+
+/// FIPS 203 §7.3 hash check. dk = dk_PKE (1152) ‖ ek (1184) ‖ H(ek) (32) ‖ z (32),
+/// and SHA3-256 of the embedded ek must equal the stored H(ek); ml-kem 0.2 trusts
+/// the stored value. The spec has no check for dk_PKE or z. Both compared values
+/// derive from the public ek, so the variable-time comparison leaks nothing secret.
+fn dk_hash_matches(dk_bytes: &[u8]) -> bool {
+    use sha3::{Digest, Sha3_256};
+    Sha3_256::digest(&dk_bytes[1152..2336]).as_slice() == &dk_bytes[2336..2368]
 }
 
 // ── ML-DSA-65 (FIPS 204) ───────────────────────────────────────────────────

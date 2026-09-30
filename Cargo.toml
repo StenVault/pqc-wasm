@@ -15,6 +15,8 @@ ml-dsa = { version = "0.1", features = ["zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 getrandom = { version = "0.2", features = ["js"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+# Same version ml-kem 0.2 already links; used for the FIPS 203 §7.3 hash check
+sha3 = "0.10"
 
 # ml-dsa 0.1 pulls getrandom 0.4 transitively; wasm32 needs its wasm_js backend
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

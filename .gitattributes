@@ -1,0 +1,3 @@
+# Third-party test vectors must stay byte-for-byte identical to upstream:
+# tests check their sha256, so no line-ending conversion.
+tests/vectors/** -text

@@ -25,7 +25,7 @@ wasm-pack build --target nodejs  --release --out-dir pkg-nodejs
 
 ```bash
 cargo test                 # Rust unit tests (native target)
-npm test                   # interop + FIPS 203 input checks, against the pkg-nodejs build
+npm test                   # interop, FIPS 203 input checks and Wycheproof vectors, against the pkg-nodejs build
 npm run test:fips203-scan  # every single-byte change of one public key, checked against noble (~2.5 min)
 ```
 

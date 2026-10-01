@@ -50,6 +50,16 @@ impl RngCore for SliceRng<'_> {
 
 impl CryptoRng for SliceRng<'_> {}
 
+/// Copy of `ek_is_canonical` in src/lib.rs (FIPS 203 §7.2 modulus check).
+fn ek_is_canonical(ek_bytes: &[u8]) -> bool {
+    const Q: u16 = 3329;
+    ek_bytes[..1152].chunks_exact(3).all(|b| {
+        let c0 = u16::from(b[0]) | (u16::from(b[1] & 0x0f) << 8);
+        let c1 = u16::from(b[1] >> 4) | (u16::from(b[2]) << 4);
+        c0 < Q && c1 < Q
+    })
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 1184 {
         return;
@@ -58,6 +68,14 @@ fuzz_target!(|data: &[u8]| {
     let ek_enc = ml_kem::Encoded::<EK>::from_fn(|i| ek_bytes[i]);
     let ek = EK::from_bytes(&ek_enc);
 
+    // FIPS 203 defines the check as ByteEncode12(ByteDecode12(t̂)) == t̂, which is
+    // the crate's decode/encode round trip; the wrapper's direct check must agree.
+    let round_trips = ek.as_bytes()[..1152] == ek_bytes[..1152];
+    assert_eq!(ek_is_canonical(ek_bytes), round_trips);
+
+    // The wrapper rejects a non-canonical key here. The crate has already reduced
+    // `ek` to its canonical form, so encapsulating it keeps that path fuzzed even
+    // though random bytes are almost never canonical.
     let mut rng = SliceRng::new(&data[1184..]);
     let _ = ek.encapsulate(&mut rng);
 });

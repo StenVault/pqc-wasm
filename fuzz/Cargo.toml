@@ -16,6 +16,7 @@ libfuzzer-sys = "0.4"
 ml-kem = { version = "0.2", features = ["zeroize"] }
 ml-dsa = { version = "=0.1.0-rc.8", features = ["zeroize"] }
 rand_core = "0.6"
+sha3 = "0.10"
 
 [[bin]]
 name = "fuzz_mlkem768_keygen"

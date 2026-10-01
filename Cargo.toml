@@ -1,6 +1,6 @@
 [package]
 name = "stenvault-pqc"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "ML-KEM-768 + ML-DSA-65 WASM wrapper for StenVault"
 license = "MIT"

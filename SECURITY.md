@@ -4,8 +4,14 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x   | Yes       |
+| 0.3.x   | Yes       |
+| 0.2.x   | No        |
 | 0.1.x   | No        |
+
+0.2.x reaches end of life with 0.3.0 and will get no further releases. It does
+not run the FIPS 203 input checks: it accepts ML-KEM public keys that fail the
+§7.2 modulus check and secret keys that fail the §7.3 hash check. Upgrading
+changes nothing for keys from a conforming key generation (see CHANGELOG.md).
 
 ## Reporting a Vulnerability
 

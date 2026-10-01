@@ -359,6 +359,29 @@ async function testCiphertextCorruptionRegression(): Promise<void> {
   )
 }
 
+// Known difference from ml-kem 0.3: its DecapsulationKey::from_expanded also runs the
+// §7.2 modulus check on the embedded ek and rejects this key (checked against 0.3.2).
+// FIPS 203 §7.3 and noble check only the hash, and so do we. The key cannot recover the
+// sender's secret: its H(ek) is not the one the sender hashed, so both implementations
+// fall to the same implicit-rejection key.
+async function testAliasedEmbeddedEkKnownDifference(): Promise<void> {
+  const { publicKey, secretKey } = ml_kem768.keygen(new Uint8Array(64).fill(0x47))
+  const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey, new Uint8Array(32).fill(0x48))
+  let index = 0
+  while (coefficient(publicKey, index) + Q > 4095) index++
+  const aliasedEk = withCoefficient(publicKey, index, coefficient(publicKey, index) + Q)
+  const dk = Uint8Array.from(secretKey)
+  dk.set(aliasedEk, 1152)
+  dk.set(sha3_256(aliasedEk), 2336)
+
+  const wasm = await attempt(() => decapsulate(cipherText, dk))
+  const noble = nobleDecapsulate(cipherText, dk)
+  check(
+    typeof wasm !== 'string' && typeof noble !== 'string' && arraysEqual(wasm, noble) && !arraysEqual(wasm, sharedSecret),
+    `dk whose embedded ek is an alias (coefficient ${index}: ${coefficient(publicKey, index)} → ${coefficient(aliasedEk, index)}) with H(ek) recomputed: no error, same implicit-rejection key as noble (ml-kem 0.3 rejects it)${typeof wasm === 'string' ? ` — wasm ${wasm}` : ''}`,
+  )
+}
+
 async function testDecapsulateWrongLength(): Promise<void> {
   const kp = await generateKemKeyPair()
   const { cipherText } = ml_kem768.encapsulate(kp.publicKey)
@@ -392,6 +415,7 @@ async function main(): Promise<void> {
   await testValidKeysDecapsulate()
   await testDkChangesAgainstNoble()
   await testCiphertextCorruptionRegression()
+  await testAliasedEmbeddedEkKnownDifference()
   await testDecapsulateWrongLength()
 
   if (failures > 0) {

@@ -303,6 +303,26 @@ fn corrupted_ciphertext_still_yields_implicit_rejection() {
 }
 
 #[test]
+fn aliased_embedded_ek_with_matching_hash_is_not_rejected() {
+    // Known difference from ml-kem 0.3: DecapsulationKey::from_expanded there also
+    // runs the §7.2 modulus check on the embedded ek and rejects this key (checked
+    // against 0.3.2). FIPS 203 §7.3 and noble check only the hash, and so do we.
+    // The key still cannot recover the sender's secret: its H(ek) is not the one
+    // the sender hashed into G, so decapsulation falls to implicit rejection.
+    let (ek, dk) = keypair(47);
+    let (ct, ss) = encapsulated(&ek, 47);
+    let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
+    let mut alias = dk.clone();
+    set_coefficient(&mut alias[DK_EK], index, coefficient(&ek, index) + Q);
+    let h = sha3_256(&alias[DK_EK]);
+    alias[DK_H].copy_from_slice(&h);
+
+    let got = decapsulate(&alias, &ct);
+    assert_eq!(got, Ok(implicit_rejection(&alias[DK_Z], &ct)));
+    assert_ne!(got, Ok(ss));
+}
+
+#[test]
 fn wrong_length_decapsulation_inputs_are_still_rejected() {
     let (ek, dk) = keypair(43);
     let (ct, _) = encapsulated(&ek, 43);

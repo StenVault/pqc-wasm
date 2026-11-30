@@ -1,0 +1,59 @@
+name: Audit
+
+# Fixes reach this package through dependency releases, not through pushes
+# here, so these checks also run on a schedule. A failed run emails whoever
+# last changed the cron line.
+on:
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit@0.23.0
+
+      - name: RustSec
+        run: cargo audit
+
+      # Dev dependencies run inside the publish workflow, so a malicious
+      # release of one matters; low-severity dev-server advisories do not.
+      - name: npm
+        run: npm audit --audit-level=high
+
+  upstream:
+    name: Unreviewed upstream releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: python3 -I .github/upstream.py
+
+  keepalive:
+    name: Keep the schedule enabled
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # GitHub disables scheduled workflows after 60 days without activity
+      # in a public repository; enabling the workflow resets that counter.
+      - run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/audit.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}

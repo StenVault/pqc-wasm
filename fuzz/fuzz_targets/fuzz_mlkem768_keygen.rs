@@ -1,7 +1,8 @@
 #![no_main]
+use core::convert::Infallible;
 use libfuzzer_sys::fuzz_target;
-use ml_kem::{KemCore, MlKem768};
-use rand_core::{CryptoRng, RngCore};
+use ml_kem::{Kem, MlKem768};
+use rand_core::{TryCryptoRng, TryRng};
 
 /// Deterministic RNG backed by fuzzer-supplied bytes.
 /// Returns 0x00 once the input is exhausted.
@@ -16,20 +17,22 @@ impl<'a> SliceRng<'a> {
     }
 }
 
-impl RngCore for SliceRng<'_> {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for SliceRng<'_> {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut buf = [0u8; 4];
-        self.fill_bytes(&mut buf);
-        u32::from_le_bytes(buf)
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf))
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut buf = [0u8; 8];
-        self.fill_bytes(&mut buf);
-        u64::from_le_bytes(buf)
+        self.try_fill_bytes(&mut buf)?;
+        Ok(u64::from_le_bytes(buf))
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         for byte in dest.iter_mut() {
             if self.pos < self.data.len() {
                 *byte = self.data[self.pos];
@@ -38,15 +41,11 @@ impl RngCore for SliceRng<'_> {
                 *byte = 0;
             }
         }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for SliceRng<'_> {}
+impl TryCryptoRng for SliceRng<'_> {}
 
 // ML-KEM-768 keygen needs 64 bytes of randomness (d=32 + z=32 per FIPS 203).
 fuzz_target!(|data: &[u8]| {
@@ -54,5 +53,5 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let mut rng = SliceRng::new(data);
-    let _ = MlKem768::generate(&mut rng);
+    let _ = MlKem768::generate_keypair_from_rng(&mut rng);
 });

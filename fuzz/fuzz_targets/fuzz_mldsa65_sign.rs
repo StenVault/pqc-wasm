@@ -1,7 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 use ml_dsa::signature::Signer;
-use ml_dsa::{B32, ExpandedSigningKey, MlDsa65};
+use ml_dsa::{B32, MlDsa65, SigningKey};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 32 {
@@ -11,6 +11,6 @@ fuzz_target!(|data: &[u8]| {
     let seed = B32::from(seed_arr);
     let message = &data[32..];
 
-    let sk = ExpandedSigningKey::<MlDsa65>::from_seed(&seed);
+    let sk = SigningKey::<MlDsa65>::from_seed(&seed);
     let _ = sk.try_sign(message);
 });

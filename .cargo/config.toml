@@ -1,4 +1,8 @@
-[build]
+[target.wasm32-unknown-unknown]
 rustflags = [
   "-C", "target-feature=+bulk-memory",
+  # The release profile strips the module, and wasm-ld then drops every
+  # custom section; without target_features, wasm-bindgen emits different,
+  # slower glue.
+  "-C", "link-arg=--keep-section=target_features",
 ]

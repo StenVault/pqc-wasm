@@ -27,6 +27,9 @@ getrandom_v04 = { package = "getrandom", version = "0.4", features = ["wasm_js"]
 opt-level = "s"
 lto = true
 overflow-checks = true
+# Drops the debug name section, which wasm-opt used to remove; its size
+# follows the compiler's symbol mangling and nothing at runtime needs it.
+strip = true
 
 # wasm-opt is a binary wasm-pack downloads at build time, and it rewrites the
 # module after LLVM with no notion of which code must stay constant-time.

@@ -29,8 +29,15 @@ impl rand_core::RngCore for TestRng {
         z ^ (z >> 31)
     }
 
+    // Written out rather than taken from rand_core's helpers, so the byte
+    // stream, and with it every pinned output below, survives a rand_core
+    // upgrade. Same bytes as rand_core 0.6's fill_bytes_via_next, because
+    // next_u32 is the low half of next_u64.
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        rand_core::impls::fill_bytes_via_next(self, dest)
+        for chunk in dest.chunks_mut(8) {
+            let word = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
@@ -343,5 +350,35 @@ fn wrong_length_decapsulation_inputs_are_still_rejected() {
             Err("invalid ciphertext length: expected 1088 bytes"),
             "ciphertext length {len}"
         );
+    }
+}
+
+// ── Outputs for pinned randomness ──────────────────────────────────────────
+
+// SHA3-256 of ek ‖ dk ‖ ct ‖ ss for each seed in SEEDS, recorded from ml-kem
+// 0.2.3 (release 0.3.1). The same randomness must give the same keys,
+// ciphertexts and secrets across dependency upgrades, so stored keys and the
+// other side of an exchange keep working.
+const PINNED: [&str; 8] = [
+    "991e1f1c818650ba42d19bbf1109489afccc378354c78b75bbe53fe1c66a3a5d",
+    "5b3302c2f6ae31386412fd38567fb00b0d924eece835a5448dc0b73528ee6432",
+    "5e3a5e72d0c4478178383d2490bedda165bbb60bf7078646e8911d21cb1aa059",
+    "f5b499dc203531a920c02b18b60954254371435c49f8fa767b115f672b63f7e8",
+    "d64f7acb94c463f86e4d0d64d5bf4f2fed1f6f29c151a233a31433a87b0c5438",
+    "321dd2e2d75619d8b0f124e3c120266bb196f994346be0d2771c5c28e0805af4",
+    "ed281663cf7eaaace5d6236e0ac0165fcf58877e8b2145a6432fc8c668eba008",
+    "b9368ed3a822209d93f369057ddb2a9dabfa5452ead7852b6045c1db8ed74b1d",
+];
+
+#[test]
+fn pinned_randomness_gives_the_same_outputs() {
+    for (seed, expected) in SEEDS.into_iter().zip(PINNED) {
+        let (ek, dk) = keypair(seed);
+        let (ct, ss) = encapsulated(&ek, seed);
+        let digest: String = sha3_256(&[ek, dk, ct, ss].concat())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(digest, expected, "seed {seed}");
     }
 }

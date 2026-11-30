@@ -27,8 +27,13 @@ jobs:
       - name: Install cargo-audit
         run: cargo install --locked cargo-audit@0.23.0
 
+      # The fuzz and proof crates have their own lockfiles, which pin the
+      # shared crates to the versions Cargo.lock ships.
       - name: RustSec
-        run: cargo audit
+        run: |
+          cargo audit
+          cargo audit --file fuzz/Cargo.lock
+          cargo audit --file proofs/Cargo.lock
 
       # Dev dependencies run inside the publish workflow, so a malicious
       # release of one matters; low-severity dev-server advisories do not.

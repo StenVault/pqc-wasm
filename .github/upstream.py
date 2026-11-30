@@ -12,17 +12,17 @@ import sys
 import urllib.request
 
 REVIEWED = {
-    "ml-kem": ["0.2.3", "0.3.4"],
+    "ml-kem": ["0.3.4"],
     "ml-dsa": ["0.1.2"],
     "module-lattice": ["0.2.4"],
     "ctutils": ["0.4.8"],
     "cmov": ["0.5.4"],
-    "sha3": ["0.10.9", "0.12.0"],
+    "sha3": ["0.12.0"],
     "shake": ["0.1.0"],
-    "keccak": ["0.1.6", "0.2.2"],
+    "keccak": ["0.2.2"],
     "zeroize": ["1.9.2"],
-    "getrandom": ["0.2.17", "0.4.3"],
-    "rand_core": ["0.6.4", "0.10.1"],
+    "getrandom": ["0.4.3"],
+    "rand_core": ["0.10.1"],
 }
 
 

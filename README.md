@@ -75,6 +75,7 @@ const valid = await verify(message, signature, sigKp.publicKey)
 | `decapsulate` | `invalid decapsulation key length: expected 2400 bytes` | wrong length |
 | `decapsulate` | `invalid ciphertext length: expected 1088 bytes` | wrong length |
 | `decapsulate` | `decapsulation key hash check failed` | SHA3-256 of the public key inside `secretKey` differs from the hash stored after it (FIPS 203 §7.3) |
+| `decapsulate` | `decapsulation key embeds a non-canonical encapsulation key` | the hash matches, but a 12-bit coefficient of the public key inside `secretKey` is ≥ 3329 (the §7.2 check, applied to that key); key generation never produces such a key |
 
 A corrupted ciphertext does not throw. `decapsulate` returns ML-KEM's
 implicit-rejection secret, which does not match the sender's.
@@ -108,13 +109,14 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 
 - **Constant-time**: `subtle` crate in Rust, preserved through WASM compilation
 - **Memory zeroing**: `zeroize` crate with `#[derive(ZeroizeOnDrop)]` on all secret-holding structs
-- **FIPS 203 input checks**: `encapsulate` runs the §7.2 modulus check and `decapsulate` the §7.3 hash check before calling `ml-kem`. `ml-kem` 0.2.x skips both: it reduces out-of-range key coefficients mod q and trusts the stored hash.
+- **FIPS 203 input checks**: `encapsulate` runs the §7.2 modulus check; `decapsulate` runs the §7.3 hash check, then the §7.2 check on the public key inside the secret key. `ml-kem` 0.3 runs the same checks; this package runs its own first, so the errors do not depend on the crate.
 - **No audit**: Neither RustCrypto nor this wrapper have been independently audited. RustCrypto is honest about this.
 - **CVE-2026-22705**: Timing side-channel in `ml-dsa` Decompose function, patched in `>= 0.1.0-rc.3` (Barrett reduction).
 - **CVE-2026-24850**: Signature malleability via duplicate hint indices in `ml-dsa`, patched in `>= 0.1.0-rc.4`.
 - **GHSA-h37v-hp6w-2pp8**: Off-by-two in `ml-dsa` `use_hint` when `r0 = 0` (FIPS 204 Alg. 40 deviation), patched in `>= 0.1.0-rc.5`.
 - **RUSTSEC-2026-0385**: Non-constant-time mask generation and `u128` comparisons in `ctutils`, which `ml-dsa` uses for constant-time selection, patched in `ctutils >= 0.4.4` (this package: 0.3.1).
 - Cargo.toml requires `ml-dsa >= 0.1.2`, the first release that pulls a patched `ctutils`. Signing uses ML-DSA's deterministic variant.
+- Cargo.toml requires `ml-kem >= 0.3.4`, which removed a secret-indexed table lookup from noise sampling and made the conditional subtraction mod q constant-time.
 - **Supply chain**: `Cargo.lock` committed, CI runs `cargo audit` before every build.
 
 ## License

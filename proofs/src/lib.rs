@@ -10,20 +10,17 @@
 
 #[cfg(kani)]
 mod mlkem {
-    use ml_kem::{KemCore, MlKem768};
-
-    type EK = <MlKem768 as KemCore>::EncapsulationKey;
-    type DK = <MlKem768 as KemCore>::DecapsulationKey;
+    use ml_kem::{EncapsulationKey768, ExpandedDecapsulationKey, Key, MlKem768};
 
     // ── Size invariants ────────────────────────────────────────────────
     // If ml-kem changes a key or ciphertext size, the hardcoded length
-    // checks in src/lib.rs go stale and from_fn indexes out of bounds.
-    // These proofs fail first.
+    // checks in src/lib.rs go stale and every slice-to-array conversion
+    // after them fails. These proofs fail first.
 
     #[kani::proof]
     fn ek_encoded_size_is_1184() {
         assert!(
-            core::mem::size_of::<ml_kem::Encoded<EK>>() == 1184,
+            core::mem::size_of::<Key<EncapsulationKey768>>() == 1184,
             "EK encoded size diverged from wrapper constant — update ml_kem_768_encapsulate"
         );
     }
@@ -31,7 +28,7 @@ mod mlkem {
     #[kani::proof]
     fn dk_encoded_size_is_2400() {
         assert!(
-            core::mem::size_of::<ml_kem::Encoded<DK>>() == 2400,
+            core::mem::size_of::<ExpandedDecapsulationKey<MlKem768>>() == 2400,
             "DK encoded size diverged from wrapper constant — update ml_kem_768_decapsulate"
         );
     }

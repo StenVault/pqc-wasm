@@ -8,8 +8,8 @@ publish = false
 cargo-kani = true
 
 [dependencies]
-ml-kem = { version = "0.2", features = ["zeroize"] }
-ml-dsa = { version = "=0.1.0-rc.8", features = ["zeroize"] }
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

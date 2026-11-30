@@ -43,6 +43,7 @@ We aim to acknowledge reports within **48 hours** and provide a fix or mitigatio
 
 | ID | Severity | Description | Fixed In |
 |----|----------|-------------|----------|
+| RUSTSEC-2026-0385 | Unrated | Non-constant-time mask generation and `u128` comparisons in `ctutils`, used by `ml-dsa` for constant-time selection; the comparisons branched on 32-bit targets such as wasm32 | `ctutils >= 0.4.4` (this package: 0.3.1) |
 | GHSA-h37v-hp6w-2pp8 | Moderate | Off-by-two in `ml-dsa` `use_hint` when `r0 = 0` (valid signatures fail verify in edge case; FIPS 204 Alg. 40 deviation) | `ml-dsa >= 0.1.0-rc.5` |
 | CVE-2026-24850 | Medium | Signature malleability via duplicate hint indices in `ml-dsa` | `ml-dsa >= 0.1.0-rc.4` |
 | CVE-2026-22705 | High | Timing side-channel in `ml-dsa` Decompose function | `ml-dsa >= 0.1.0-rc.3` |

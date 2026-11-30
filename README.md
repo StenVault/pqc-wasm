@@ -113,7 +113,8 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 - **CVE-2026-22705**: Timing side-channel in `ml-dsa` Decompose function, patched in `>= 0.1.0-rc.3` (Barrett reduction).
 - **CVE-2026-24850**: Signature malleability via duplicate hint indices in `ml-dsa`, patched in `>= 0.1.0-rc.4`.
 - **GHSA-h37v-hp6w-2pp8**: Off-by-two in `ml-dsa` `use_hint` when `r0 = 0` (FIPS 204 Alg. 40 deviation), patched in `>= 0.1.0-rc.5`.
-- Cargo.toml tracks `ml-dsa = "0.1"` (stable 0.1.1); the FIPS 204 seed API and WASM stack-overflow fix that justified the former `=0.1.0-rc.8` pin shipped in 0.1.0. Signing uses ML-DSA's deterministic variant.
+- **RUSTSEC-2026-0385**: Non-constant-time mask generation and `u128` comparisons in `ctutils`, which `ml-dsa` uses for constant-time selection, patched in `ctutils >= 0.4.4` (this package: 0.3.1).
+- Cargo.toml requires `ml-dsa >= 0.1.2`, the first release that pulls a patched `ctutils`. Signing uses ML-DSA's deterministic variant.
 - **Supply chain**: `Cargo.lock` committed, CI runs `cargo audit` before every build.
 
 ## License

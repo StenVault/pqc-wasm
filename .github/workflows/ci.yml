@@ -17,9 +17,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Pinned so a new LLVM cannot change the shipped code, constant-time
+      # paths included, without a deliberate bump; the weekly audit reports
+      # each new stable release.
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

@@ -7,6 +7,7 @@ newest release whose CHANGELOG was read. After reading a new one, bump it.
 """
 
 import json
+import re
 import sys
 import urllib.request
 
@@ -55,8 +56,24 @@ def releases(name):
     ]
 
 
+def rust_is_current():
+    # Release builds use the toolchain pinned in ci.yml, so a new stable
+    # release is a decision to make, not one to take silently.
+    with open(".github/workflows/ci.yml") as ci:
+        pinned = re.search(r"toolchain: (\d+\.\d+\.\d+)", ci.read()).group(1)
+    url = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
+    with urllib.request.urlopen(url, timeout=30) as response:
+        manifest = response.read().decode()
+    stable = re.search(r'\[pkg\.rustc\]\s*version = "(\d+\.\d+\.\d+)', manifest).group(1)
+    if parse(stable) > parse(pinned):
+        print(f"::error::Rust {stable} is out (ci.yml pins {pinned}): read its release notes, then bump the pin")
+        return False
+    print(f"rust: {pinned} is the current stable")
+    return True
+
+
 def main():
-    unreviewed = 0
+    unreviewed = 0 if rust_is_current() else 1
     for name, reviewed in REVIEWED.items():
         published = releases(name)
         reviewed = [parse(v) for v in reviewed]

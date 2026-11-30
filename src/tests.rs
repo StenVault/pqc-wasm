@@ -2,13 +2,19 @@
 // They drive the inner functions behind the wasm exports, because JsError
 // cannot be built outside wasm32. Run: cargo test
 
-use super::*;
-use core::ops::Range;
-use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+// The API exposes the expanded decapsulation key, which ml-kem 0.3 deprecates.
+#![allow(deprecated)]
 
-type EK = <MlKem768 as KemCore>::EncapsulationKey;
-type DK = <MlKem768 as KemCore>::DecapsulationKey;
+use super::*;
+use core::convert::Infallible;
+use core::ops::Range;
+use ml_kem::{
+    Ciphertext, Decapsulate, DecapsulationKey768, Encapsulate, EncapsulationKey768,
+    ExpandedKeyEncoding, InvalidKey, Kem, KeyExport, MlKem768,
+};
+
+type EK = EncapsulationKey768;
+type DK = DecapsulationKey768;
 
 const NOT_CANONICAL: &str = "encapsulation key is not canonical";
 const Q: u16 = 3329;
@@ -16,43 +22,60 @@ const Q: u16 = 3329;
 /// SplitMix64, so key generation and encapsulation randomness can be pinned.
 struct TestRng(u64);
 
-impl rand_core::RngCore for TestRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u64() as u32
-    }
-
-    fn next_u64(&mut self) -> u64 {
+impl TestRng {
+    fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
+}
+
+impl rand_core::TryRng for TestRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(self.next() as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(self.next())
+    }
 
     // Written out rather than taken from rand_core's helpers, so the byte
     // stream, and with it every pinned output below, survives a rand_core
     // upgrade. Same bytes as rand_core 0.6's fill_bytes_via_next, because
     // next_u32 is the low half of next_u64.
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         for chunk in dest.chunks_mut(8) {
-            let word = self.next_u64().to_le_bytes();
+            let word = self.next().to_le_bytes();
             chunk.copy_from_slice(&word[..chunk.len()]);
         }
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl rand_core::CryptoRng for TestRng {}
+impl rand_core::TryCryptoRng for TestRng {}
 
 const SEEDS: [u64; 8] = [0, 1, 2, 3, 0x5eed, 0xdead_beef, u64::MAX, 0x0123_4567_89ab_cdef];
 
 fn keypair(seed: u64) -> (Vec<u8>, Vec<u8>) {
-    let (dk, ek) = MlKem768::generate(&mut TestRng(seed));
-    (ek.as_bytes().to_vec(), dk.as_bytes().to_vec())
+    let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut TestRng(seed));
+    (ek.to_bytes().to_vec(), dk.to_expanded_bytes().to_vec())
+}
+
+// The crate's own decoding, to check it accepts and rejects what the wrapper does.
+fn crate_ek(ek: &[u8]) -> Result<EK, InvalidKey> {
+    EK::new(ek.try_into().unwrap())
+}
+
+fn crate_dk(dk: &[u8]) -> Result<DK, InvalidKey> {
+    DK::from_expanded(dk.try_into().unwrap())
+}
+
+fn crate_ct(ct: &[u8]) -> Ciphertext<MlKem768> {
+    ct.try_into().unwrap()
 }
 
 // t̂ packs 768 coefficients as 12-bit values, two per 3-byte group:
@@ -90,9 +113,22 @@ fn generated_keys_are_accepted() {
         let (ek, dk) = keypair(seed);
         let encap = encapsulate(&ek).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
 
-        let dk = DK::from_bytes(&ml_kem::Encoded::<DK>::from_fn(|i| dk[i]));
-        let ct = ml_kem::Ciphertext::<MlKem768>::from_fn(|i| encap.ciphertext[i]);
-        assert_eq!(dk.decapsulate(&ct).unwrap()[..], encap.shared_secret[..], "seed {seed}");
+        let dk = crate_dk(&dk).unwrap_or_else(|_| panic!("seed {seed}: crate rejected dk"));
+        let ss = dk.decapsulate(&crate_ct(&encap.ciphertext));
+        assert_eq!(ss[..], encap.shared_secret[..], "seed {seed}");
+    }
+}
+
+#[test]
+fn exported_key_generation_round_trips() {
+    // The export draws from the OS RNG, which the other tests replace with TestRng.
+    for _ in 0..4 {
+        let kp = ml_kem_768_generate();
+        assert_eq!(kp.encapsulation_key.len(), 1184);
+        assert_eq!(kp.decapsulation_key.len(), 2400);
+        let encap = encapsulate_768(&kp.encapsulation_key, &mut UnwrapErr(SysRng)).unwrap();
+        let decap = decapsulate_768(&kp.decapsulation_key, &encap.ciphertext).unwrap();
+        assert_eq!(decap.shared_secret, encap.shared_secret);
     }
 }
 
@@ -103,6 +139,7 @@ fn largest_reduced_coefficient_is_accepted_everywhere() {
         let mut key = ek.clone();
         set_coefficient(&mut key, index, Q - 1);
         assert!(encapsulate(&key).is_ok(), "coefficient {index} = 3328 was rejected");
+        assert!(crate_ek(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
     }
 }
 
@@ -118,22 +155,22 @@ fn unreduced_coefficients_are_rejected_everywhere() {
                 Some(NOT_CANONICAL),
                 "coefficient {index} = {value} was accepted"
             );
+            assert!(crate_ek(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
         }
     }
 }
 
 #[test]
 fn alias_of_a_real_key_is_rejected() {
-    // c and c + q are the same field element, so without the check the crate
-    // decodes both byte strings to one key: a second encoding of the same key.
+    // c and c + q are the same field element: ml-kem 0.2 decoded both byte
+    // strings to one key, a second encoding of it. ml-kem 0.3 rejects the
+    // alias while decoding, as the wrapper does.
     let (ek, _) = keypair(11);
     let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
     let mut alias = ek.clone();
     set_coefficient(&mut alias, index, coefficient(&ek, index) + Q);
     assert_ne!(alias, ek);
-
-    let decode = |b: &[u8]| EK::from_bytes(&ml_kem::Encoded::<EK>::from_fn(|i| b[i]));
-    assert_eq!(decode(&alias), decode(&ek), "premise: the crate reduces mod q while decoding");
+    assert!(crate_ek(&alias).is_err(), "premise: the crate rejects the alias");
 
     assert!(encapsulate(&ek).is_ok());
     assert_eq!(encapsulate(&alias).err(), Some(NOT_CANONICAL));
@@ -144,11 +181,12 @@ fn rho_is_not_checked() {
     // FIPS 203 §7.2 checks only ek[0..384k]; the last 32 bytes are the seed rho.
     let (ek, _) = keypair(13);
     let mut noise = [0u8; 32];
-    rand_core::RngCore::fill_bytes(&mut TestRng(99), &mut noise);
+    rand_core::Rng::fill_bytes(&mut TestRng(99), &mut noise);
     for rho in [[0x00; 32], [0xff; 32], noise] {
         let mut key = ek.clone();
         key[1152..].copy_from_slice(&rho);
         assert!(encapsulate(&key).is_ok(), "rho {rho:02x?} was rejected");
+        assert!(crate_ek(&key).is_ok(), "rho {rho:02x?}: crate disagrees");
     }
 }
 
@@ -158,8 +196,8 @@ fn valid_keys_encapsulate_exactly_as_the_crate_does() {
         let (ek, _) = keypair(seed);
         let ours = encapsulate_768(&ek, &mut TestRng(seed ^ 0xa5a5)).unwrap();
 
-        let key = EK::from_bytes(&ml_kem::Encoded::<EK>::from_fn(|i| ek[i]));
-        let (ct, ss) = key.encapsulate(&mut TestRng(seed ^ 0xa5a5)).unwrap();
+        let key = crate_ek(&ek).unwrap();
+        let (ct, ss) = key.encapsulate_with_rng(&mut TestRng(seed ^ 0xa5a5));
         assert_eq!(ours.ciphertext[..], ct[..], "seed {seed}");
         assert_eq!(ours.shared_secret[..], ss[..], "seed {seed}");
     }
@@ -179,7 +217,7 @@ fn wrong_length_encapsulation_key_is_still_rejected() {
     }
 }
 
-// ── Decapsulation key hash check (FIPS 203 §7.3) ───────────────────────────
+// ── Decapsulation key checks (FIPS 203 §7.3) ───────────────────────────────
 
 const HASH_MISMATCH: &str = "decapsulation key hash check failed";
 
@@ -205,8 +243,8 @@ fn sha3_256(bytes: &[u8]) -> Vec<u8> {
 
 // ML-KEM's implicit-rejection key J(z ‖ c) = SHAKE256(z ‖ c) truncated to 32 bytes.
 fn implicit_rejection(z: &[u8], ct: &[u8]) -> Vec<u8> {
-    use sha3::digest::{ExtendableOutput, Update, XofReader};
-    let mut shake = sha3::Shake256::default();
+    use shake::{ExtendableOutput, Update, XofReader};
+    let mut shake = shake::Shake256::default();
     shake.update(z);
     shake.update(ct);
     let mut out = vec![0u8; 32];
@@ -231,20 +269,22 @@ fn valid_keys_decapsulate_as_before() {
         let (ct, ss) = encapsulated(&ek, seed);
         assert_eq!(decapsulate(&dk, &ct), Ok(ss.clone()), "seed {seed}");
 
-        let raw = DK::from_bytes(&ml_kem::Encoded::<DK>::from_fn(|i| dk[i]));
-        let raw_ss = raw.decapsulate(&ml_kem::Ciphertext::<MlKem768>::from_fn(|i| ct[i])).unwrap();
+        let raw_ss = crate_dk(&dk).unwrap().decapsulate(&crate_ct(&ct));
         assert_eq!(raw_ss[..], ss[..], "seed {seed}: crate");
     }
 }
 
 #[test]
 fn changed_embedded_ek_is_rejected() {
+    // Some of these flips also make the ek non-canonical; the hash check runs
+    // first, so the error is the hash one, as before that check existed.
     let (ek, dk) = keypair(19);
     let (ct, _) = encapsulated(&ek, 19);
     for position in DK_EK {
         let mut key = dk.clone();
         key[position] ^= 1 << (position % 8);
         assert_eq!(decapsulate(&key, &ct), Err(HASH_MISMATCH), "position {position}");
+        assert!(crate_dk(&key).is_err(), "position {position}: crate disagrees");
     }
 }
 
@@ -258,6 +298,7 @@ fn changed_stored_hash_is_rejected() {
             let mut key = dk.clone();
             key[position] ^= 1 << bit;
             assert_eq!(decapsulate(&key, &ct), Err(HASH_MISMATCH), "position {position} bit {bit}");
+            assert!(crate_dk(&key).is_err(), "position {position} bit {bit}: crate disagrees");
         }
     }
 }
@@ -272,6 +313,7 @@ fn changed_z_is_not_detected() {
         let mut key = dk.clone();
         key[position] ^= 0x01;
         assert_eq!(decapsulate(&key, &ct), Ok(ss.clone()), "position {position}");
+        assert!(crate_dk(&key).is_ok(), "position {position}: crate disagrees");
     }
 }
 
@@ -288,6 +330,7 @@ fn changed_dk_pke_is_not_detected() {
         let got = decapsulate(&key, &ct);
         assert_eq!(got, Ok(implicit_rejection(&key[DK_Z], &ct)), "position {position}");
         assert_ne!(got, Ok(ss.clone()), "position {position}");
+        assert!(crate_dk(&key).is_ok(), "position {position}: crate disagrees");
     }
 }
 
@@ -299,8 +342,8 @@ fn corrupted_ciphertext_still_yields_implicit_rejection() {
     let (ct, ss) = encapsulated(&ek, 37);
     let mut rng = TestRng(41);
     for _ in 0..64 {
-        let position = rand_core::RngCore::next_u32(&mut rng) as usize % ct.len();
-        let mask = 1 + (rand_core::RngCore::next_u32(&mut rng) % 255) as u8;
+        let position = rand_core::Rng::next_u32(&mut rng) as usize % ct.len();
+        let mask = 1 + (rand_core::Rng::next_u32(&mut rng) % 255) as u8;
         let mut bad = ct.clone();
         bad[position] ^= mask;
         let got = decapsulate(&dk, &bad);
@@ -309,24 +352,46 @@ fn corrupted_ciphertext_still_yields_implicit_rejection() {
     }
 }
 
-#[test]
-fn aliased_embedded_ek_with_matching_hash_is_not_rejected() {
-    // Known difference from ml-kem 0.3: DecapsulationKey::from_expanded there also
-    // runs the §7.2 modulus check on the embedded ek and rejects this key (checked
-    // against 0.3.2). FIPS 203 §7.3 and noble check only the hash, and so do we.
-    // The key still cannot recover the sender's secret: its H(ek) is not the one
-    // the sender hashed into G, so decapsulation falls to implicit rejection.
-    let (ek, dk) = keypair(47);
-    let (ct, ss) = encapsulated(&ek, 47);
-    let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
-    let mut alias = dk.clone();
-    set_coefficient(&mut alias[DK_EK], index, coefficient(&ek, index) + Q);
-    let h = sha3_256(&alias[DK_EK]);
-    alias[DK_H].copy_from_slice(&h);
+const EMBEDDED_NOT_CANONICAL: &str = "decapsulation key embeds a non-canonical encapsulation key";
 
-    let got = decapsulate(&alias, &ct);
-    assert_eq!(got, Ok(implicit_rejection(&alias[DK_Z], &ct)));
-    assert_ne!(got, Ok(ss));
+/// `dk` with one coefficient of its embedded ek set to `value`, and H(ek)
+/// recomputed so the hash check passes.
+fn with_embedded_coefficient(dk: &[u8], index: usize, value: u16) -> Vec<u8> {
+    let mut key = dk.to_vec();
+    set_coefficient(&mut key[DK_EK], index, value);
+    let h = sha3_256(&key[DK_EK]);
+    key[DK_H].copy_from_slice(&h);
+    key
+}
+
+#[test]
+fn aliased_embedded_ek_with_matching_hash_is_rejected() {
+    // FIPS 203 §7.3 and noble check only the hash, which this key passes.
+    // KeyGen never produces it and ml-kem 0.3 refuses to load it. Before 0.4.0
+    // it decapsulated to the implicit-rejection key, never the sender's secret.
+    let (ek, dk) = keypair(47);
+    let (ct, _) = encapsulated(&ek, 47);
+    let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
+    let alias = with_embedded_coefficient(&dk, index, coefficient(&ek, index) + Q);
+    assert!(crate_dk(&alias).is_err(), "premise: the crate rejects it");
+
+    assert_eq!(decapsulate(&alias, &ct), Err(EMBEDDED_NOT_CANONICAL));
+}
+
+#[test]
+fn unreduced_embedded_coefficients_are_rejected_everywhere() {
+    let (ek, dk) = keypair(53);
+    let (ct, _) = encapsulated(&ek, 53);
+    for index in 0..768 {
+        for value in [Q, 4095] {
+            let key = with_embedded_coefficient(&dk, index, value);
+            assert_eq!(decapsulate(&key, &ct), Err(EMBEDDED_NOT_CANONICAL), "coefficient {index} = {value}");
+            assert!(crate_dk(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
+        }
+        let key = with_embedded_coefficient(&dk, index, Q - 1);
+        assert!(decapsulate(&key, &ct).is_ok(), "coefficient {index} = 3328 was rejected");
+        assert!(crate_dk(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
+    }
 }
 
 #[test]

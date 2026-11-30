@@ -2,6 +2,7 @@
 // which enforces them:
 //   §7.2 encapsulation key: every 12-bit coefficient of ek[0..1152] is below q = 3329
 //   §7.3 decapsulation key: SHA3-256 of the ek copy inside dk equals the H(ek) stored there
+// wasm also runs the §7.2 check on that ek copy, as ml-kem 0.3 does and noble does not.
 //
 // Run with: npx tsx tests/fips203.ts
 //   FIPS203_SEED=<uint32>  replays the seeded runs (each prints its seed)
@@ -18,6 +19,7 @@ const DK_LEN = 2400
 const CT_LEN = 1088
 const NOT_CANONICAL = 'rejected: encapsulation key is not canonical'
 const HASH_MISMATCH = 'rejected: decapsulation key hash check failed'
+const EMBEDDED_NOT_CANONICAL = 'rejected: decapsulation key embeds a non-canonical encapsulation key'
 
 // dk = dk_PKE ‖ ek ‖ H(ek) ‖ z (FIPS 203 Algorithm 16, k = 3).
 const DK_ZONES = [
@@ -359,12 +361,12 @@ async function testCiphertextCorruptionRegression(): Promise<void> {
   )
 }
 
-// Known difference from ml-kem 0.3: its DecapsulationKey::from_expanded also runs the
-// §7.2 modulus check on the embedded ek and rejects this key (checked against 0.3.2).
-// FIPS 203 §7.3 and noble check only the hash, and so do we. The key cannot recover the
-// sender's secret: its H(ek) is not the one the sender hashed, so both implementations
-// fall to the same implicit-rejection key.
-async function testAliasedEmbeddedEkKnownDifference(): Promise<void> {
+// With H(ek) recomputed over an aliased embedded ek, the key passes the §7.3 hash check,
+// which is all FIPS 203 asks for and all noble checks. KeyGen never produces such a key
+// and ml-kem 0.3 refuses to load it, so wasm rejects it. noble still decapsulates it, to
+// an implicit-rejection key rather than the sender's secret: its H(ek) is not the one the
+// sender hashed. Before 0.4.0 wasm did the same.
+async function testAliasedEmbeddedEkRejected(): Promise<void> {
   const { publicKey, secretKey } = ml_kem768.keygen(new Uint8Array(64).fill(0x47))
   const { cipherText, sharedSecret } = ml_kem768.encapsulate(publicKey, new Uint8Array(32).fill(0x48))
   let index = 0
@@ -374,12 +376,13 @@ async function testAliasedEmbeddedEkKnownDifference(): Promise<void> {
   dk.set(aliasedEk, 1152)
   dk.set(sha3_256(aliasedEk), 2336)
 
-  const wasm = await attempt(() => decapsulate(cipherText, dk))
   const noble = nobleDecapsulate(cipherText, dk)
   check(
-    typeof wasm !== 'string' && typeof noble !== 'string' && arraysEqual(wasm, noble) && !arraysEqual(wasm, sharedSecret),
-    `dk whose embedded ek is an alias (coefficient ${index}: ${coefficient(publicKey, index)} → ${coefficient(aliasedEk, index)}) with H(ek) recomputed: no error, same implicit-rejection key as noble (ml-kem 0.3 rejects it)${typeof wasm === 'string' ? ` — wasm ${wasm}` : ''}`,
+    typeof noble !== 'string' && !arraysEqual(noble, sharedSecret),
+    `premise: noble decapsulates the dk whose embedded ek is an alias (coefficient ${index}: ${coefficient(publicKey, index)} → ${coefficient(aliasedEk, index)}), with H(ek) recomputed, without an error and not to the sender's secret`,
   )
+  const wasm = await outcome(() => decapsulate(cipherText, dk))
+  check(wasm === EMBEDDED_NOT_CANONICAL, `wasm rejects that dk → ${wasm}`)
 }
 
 async function testDecapsulateWrongLength(): Promise<void> {
@@ -415,7 +418,7 @@ async function main(): Promise<void> {
   await testValidKeysDecapsulate()
   await testDkChangesAgainstNoble()
   await testCiphertextCorruptionRegression()
-  await testAliasedEmbeddedEkKnownDifference()
+  await testAliasedEmbeddedEkRejected()
   await testDecapsulateWrongLength()
 
   if (failures > 0) {

@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use getrandom::SysRng;
+use rand_core::{CryptoRng, UnwrapErr};
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -57,49 +59,52 @@ impl MlKem768EncapResult {
 }
 
 /// Generate a fresh ML-KEM-768 key pair using OS randomness.
+// ml-kem 0.3 deprecates the 2400-byte expanded decapsulation key in favour of
+// the 64-byte seed, but callers store expanded keys, so this API keeps them.
+#[allow(deprecated)]
 #[wasm_bindgen]
 pub fn ml_kem_768_generate() -> MlKem768KeyPair {
-    use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+    use ml_kem::{ExpandedKeyEncoding, Kem, KeyExport, MlKem768};
 
-    let mut rng = rand_core::OsRng;
-    let (dk, ek) = MlKem768::generate(&mut rng);
+    // A getrandom failure panics, as it did with rand_core 0.6's OsRng.
+    let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut UnwrapErr(SysRng));
 
     MlKem768KeyPair {
-        encapsulation_key: ek.as_bytes()[..].to_vec(),
-        decapsulation_key: dk.as_bytes()[..].to_vec(),
+        encapsulation_key: ek.to_bytes().to_vec(),
+        decapsulation_key: dk.to_expanded_bytes().to_vec(),
     }
 }
 
 /// Encapsulate a fresh shared secret to a 1184-byte encapsulation key.
 #[wasm_bindgen]
 pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<MlKem768EncapResult, JsError> {
-    encapsulate_768(ek_bytes, &mut rand_core::OsRng).map_err(JsError::new)
+    encapsulate_768(ek_bytes, &mut UnwrapErr(SysRng)).map_err(JsError::new)
 }
 
 // Split from the export so native tests can pin the randomness and read the
 // error: JsError cannot be constructed outside wasm32.
 fn encapsulate_768(
     ek_bytes: &[u8],
-    rng: &mut impl rand_core::CryptoRngCore,
+    rng: &mut impl CryptoRng,
 ) -> Result<MlKem768EncapResult, &'static str> {
-    use ml_kem::kem::Encapsulate;
-    use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+    use ml_kem::{Encapsulate, EncapsulationKey768, Key};
 
-    type EK = <MlKem768 as KemCore>::EncapsulationKey;
+    const WRONG_LENGTH: &str = "invalid encapsulation key length: expected 1184 bytes";
+    const NOT_CANONICAL: &str = "encapsulation key is not canonical";
 
     if ek_bytes.len() != 1184 {
-        return Err("invalid encapsulation key length: expected 1184 bytes");
+        return Err(WRONG_LENGTH);
     }
+    // ml-kem 0.3 runs the same check while decoding. Ours runs first so the
+    // error stays the same if the crate's checks or messages change.
     if !ek_is_canonical(ek_bytes) {
-        return Err("encapsulation key is not canonical");
+        return Err(NOT_CANONICAL);
     }
 
-    let ek_enc = ml_kem::Encoded::<EK>::from_fn(|i| ek_bytes[i]);
-    let ek = EK::from_bytes(&ek_enc);
+    let ek_enc: &Key<EncapsulationKey768> = ek_bytes.try_into().map_err(|_| WRONG_LENGTH)?;
+    let ek = EncapsulationKey768::new(ek_enc).map_err(|_| NOT_CANONICAL)?;
 
-    let (ct, ss) = ek
-        .encapsulate(rng)
-        .map_err(|_| "encapsulation failed")?;
+    let (ct, ss) = ek.encapsulate_with_rng(rng);
 
     Ok(MlKem768EncapResult {
         ciphertext: ct[..].to_vec(),
@@ -108,10 +113,9 @@ fn encapsulate_768(
 }
 
 /// FIPS 203 §7.2 modulus check: every 12-bit coefficient of t̂ = ek[..1152]
-/// must be below q. ml-kem 0.2 reduces them mod q while decoding instead, so
-/// without this one key would have several accepted encodings. The last 32
-/// bytes (rho) are a seed and are not checked. `ek` is public, so the
-/// early exit leaks nothing.
+/// must be below q, so one key has exactly one accepted encoding. ml-kem 0.2
+/// reduced them mod q while decoding instead. The last 32 bytes (rho) are a
+/// seed and are not checked. `ek` is public, so the early exit leaks nothing.
 fn ek_is_canonical(ek_bytes: &[u8]) -> bool {
     const Q: u16 = 3329;
     ek_bytes[..1152].chunks_exact(3).all(|b| {
@@ -144,32 +148,43 @@ pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem7
     decapsulate_768(dk_bytes, ct_bytes).map_err(JsError::new)
 }
 
-// Split from the export so native tests can read the error.
+// Split from the export so native tests can read the error. Expanded keys are
+// deprecated in ml-kem 0.3; see ml_kem_768_generate.
+#[allow(deprecated)]
 fn decapsulate_768(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResult, &'static str> {
-    use ml_kem::kem::Decapsulate;
-    use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+    use ml_kem::{Ciphertext, Decapsulate, DecapsulationKey768, ExpandedDecapsulationKey, MlKem768};
 
-    type DK = <MlKem768 as KemCore>::DecapsulationKey;
-    type CT = ml_kem::Ciphertext<MlKem768>;
+    const WRONG_DK_LENGTH: &str = "invalid decapsulation key length: expected 2400 bytes";
+    const WRONG_CT_LENGTH: &str = "invalid ciphertext length: expected 1088 bytes";
 
     if dk_bytes.len() != 2400 {
-        return Err("invalid decapsulation key length: expected 2400 bytes");
+        return Err(WRONG_DK_LENGTH);
     }
     if ct_bytes.len() != 1088 {
-        return Err("invalid ciphertext length: expected 1088 bytes");
+        return Err(WRONG_CT_LENGTH);
     }
     if !dk_hash_matches(dk_bytes) {
         return Err("decapsulation key hash check failed");
     }
+    // Recomputing H(ek) over an aliased ek gets past the hash check, which is
+    // all FIPS 203 §7.3 asks for. KeyGen never produces such a key and ml-kem
+    // 0.3 refuses to load one. Checked after the hash, so a key that fails both
+    // gives the same error as before this check existed.
+    if !ek_is_canonical(&dk_bytes[1152..2336]) {
+        return Err("decapsulation key embeds a non-canonical encapsulation key");
+    }
 
-    let dk_enc = ml_kem::Encoded::<DK>::from_fn(|i| dk_bytes[i]);
-    let dk = DK::from_bytes(&dk_enc);
+    // Borrowed, not copied: a stack copy of the secret key would outlive this
+    // call without being wiped.
+    let dk_enc: &ExpandedDecapsulationKey<MlKem768> =
+        dk_bytes.try_into().map_err(|_| WRONG_DK_LENGTH)?;
+    let ct: &Ciphertext<MlKem768> = ct_bytes.try_into().map_err(|_| WRONG_CT_LENGTH)?;
 
-    let ct = CT::from_fn(|i| ct_bytes[i]);
+    // Runs the §7.2 and §7.3 checks again; ours above already passed.
+    let dk = DecapsulationKey768::from_expanded(dk_enc)
+        .map_err(|_| "decapsulation key check failed")?;
 
-    let ss = dk
-        .decapsulate(&ct)
-        .map_err(|_| "decapsulation failed")?;
+    let ss = dk.decapsulate(ct);
 
     Ok(MlKem768DecapResult {
         shared_secret: ss[..].to_vec(),
@@ -177,7 +192,7 @@ fn decapsulate_768(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResu
 }
 
 /// FIPS 203 §7.3 hash check. dk = dk_PKE (1152) ‖ ek (1184) ‖ H(ek) (32) ‖ z (32),
-/// and SHA3-256 of the embedded ek must equal the stored H(ek); ml-kem 0.2 trusts
+/// and SHA3-256 of the embedded ek must equal the stored H(ek); ml-kem 0.2 trusted
 /// the stored value. The spec has no check for dk_PKE or z. Both compared values
 /// derive from the public ek, so the variable-time comparison leaks nothing secret.
 fn dk_hash_matches(dk_bytes: &[u8]) -> bool {
@@ -217,9 +232,9 @@ pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
     use ml_dsa::{B32, MlDsa65, SigningKey};
     use ml_dsa::signature::Keypair;
 
-    // getrandom with the `js` feature routes to crypto.getRandomValues under wasm32
+    // getrandom with the `wasm_js` feature routes to crypto.getRandomValues under wasm32
     let mut seed_bytes = [0u8; 32];
-    getrandom::getrandom(&mut seed_bytes).expect("getrandom failed");
+    getrandom::fill(&mut seed_bytes).expect("getrandom failed");
     let mut seed = B32::from(seed_bytes);
     seed_bytes.zeroize();
 

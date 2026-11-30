@@ -1,47 +1,55 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
 
-      # Security audit FIRST — fail fast on known advisories
-      - name: Install cargo-audit
-        run: cargo install cargo-audit
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # Exact versions, built from crates.io with their own lockfiles. With
+      # the wasm-bindgen that Cargo.lock needs already on PATH, wasm-pack
+      # downloads nothing (wasm-opt is off in Cargo.toml).
+      - name: Install tools
+        run: |
+          cargo install --locked cargo-audit@0.23.0
+          cargo install --locked wasm-pack@0.15.1
+          cargo install --locked wasm-bindgen-cli@"$(cargo pkgid wasm-bindgen | sed 's/.*@//')"
+
       - name: Audit dependencies
         run: cargo audit
 
       - name: Rust unit tests
         run: cargo test
 
-      - name: Install wasm-pack
-        run: cargo install wasm-pack
+      # The publish workflow reuses this job, so dependency install scripts
+      # would run there too; nothing here needs them.
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts
 
-      - name: Build (bundler target)
-        run: wasm-pack build --target bundler --release --out-dir pkg-bundler
+      - name: Build
+        run: npm run build
 
-      - name: Build (nodejs target)
-        run: wasm-pack build --target nodejs --release --out-dir pkg-nodejs
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Build TypeScript
-        run: npx tsc
-
-      - name: Run interop tests
+      - name: Test
         run: npm test
 
       - name: WASM size check
@@ -59,3 +67,23 @@ jobs:
             echo "::error::pkg-nodejs WASM exceeds 500KB ($NODEJS_SIZE bytes)"
             exit 1
           fi
+
+      # wasm-pack writes a .gitignore into each output directory, which once
+      # kept the .wasm files out of the published package.
+      - name: Pack
+        run: |
+          npm pack
+          for target in bundler nodejs; do
+            tar -tzf stenvault-pqc-wasm-*.tgz | grep -qx "package/pkg-$target/stenvault_pqc_bg.wasm" \
+              || { echo "::error::pkg-$target/stenvault_pqc_bg.wasm is missing from the tarball"; exit 1; }
+          done
+          sha256sum stenvault-pqc-wasm-*.tgz | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: |
+            stenvault-pqc-wasm-*.tgz
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7

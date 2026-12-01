@@ -4,9 +4,9 @@ Post-quantum cryptography WASM wrapper for StenVault — ML-KEM-768 and ML-KEM-1
 
 ## Why
 
-Replaces `@openforge-sh/liboqs` (unofficial C wrapper, single anonymous maintainer, 0 stars) with a self-maintained Rust→WASM build using the RustCrypto ecosystem (`ml-kem` + `ml-dsa` crates).
+Replaces `@openforge-sh/liboqs`, an unofficial wrapper of the liboqs C library, with a self-maintained Rust→WASM build of the RustCrypto `ml-kem` and `ml-dsa` crates.
 
-WASM preserves constant-time properties from the Rust `subtle` crate — pure JS alternatives (noble-post-quantum, mlkem) cannot guarantee this due to V8 JIT and GC interference.
+RustCrypto writes these crates to run in constant time, with `ctutils` for selections and comparisons. Neither WebAssembly nor a JavaScript engine guarantees that compiled code keeps that property, and this package has not verified it on the final `.wasm`. `npm run test:timing` checks total running time statistically; see Security for what it does not cover.
 
 ## Build
 
@@ -27,7 +27,16 @@ wasm-pack build --target nodejs  --release --out-dir pkg-nodejs
 cargo test                 # Rust unit tests (native target)
 npm test                   # interop, FIPS 203 input checks, Wycheproof vectors and memory wiping, against the pkg-nodejs build
 npm run test:fips203-scan  # every single-byte change of one public key per ML-KEM parameter set, checked against noble
+npm run test:timing        # dudect-style timing test of decapsulation and signing, not part of npm test
 ```
+
+The Kani proofs in `proofs/` (CI, on pull requests and `main`) check that the
+key and ciphertext types have the sizes the wrapper converts into, that ML-DSA
+verifying keys and signatures one byte short are rejected, and that two
+32-byte seed conversions cannot panic. They prove nothing about the
+cryptography or its timing. Key and ciphertext decoding is fuzzed instead, by
+the cargo-fuzz targets in `fuzz/` (ML-KEM-768 and ML-DSA-65). The global
+allocator, the crate's only `unsafe` code, is tested under Miri in CI.
 
 The FIPS 203 tests draw their samples from a seed that is printed in the output.
 `FIPS203_SEED=<n> npm test` replays a run.
@@ -132,10 +141,10 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 
 ## Security
 
-- **Constant-time**: `subtle` crate in Rust, preserved through WASM compilation
+- **Constant time**: RustCrypto writes `ml-kem` and `ml-dsa` to run in constant time, with `ctutils`. Whether the compiled `.wasm` keeps that is not verified (see SECURITY.md, Known Limitations). `npm run test:timing` finds no timing difference between valid and invalid ciphertexts in decapsulation, or between seeds in signing, in Node 24.
 - **Memory wiping**: every heap block is zeroed before it is freed, and each operation then overwrites the part of the stack it used, so no secret key, seed or shared secret is left in the module's memory after a call. `tests/memory.ts` scans the memory after every operation. The `Uint8Array`s returned to JavaScript are the caller's to overwrite.
 - **FIPS 203 input checks**: `encapsulate` runs the §7.2 modulus check; `decapsulate` runs the §7.3 hash check, then the §7.2 check on the public key inside the secret key. `ml-kem` 0.3 runs the same checks; this package runs its own first, so the errors do not depend on the crate.
-- **No audit**: Neither RustCrypto nor this wrapper have been independently audited. RustCrypto is honest about this.
+- **No audit**: Neither RustCrypto nor this wrapper have been independently audited.
 - **CVE-2026-22705**: Timing side-channel in `ml-dsa` Decompose function, patched in `>= 0.1.0-rc.3` (Barrett reduction).
 - **CVE-2026-24850**: Signature malleability via duplicate hint indices in `ml-dsa`, patched in `>= 0.1.0-rc.4`.
 - **GHSA-h37v-hp6w-2pp8**: Off-by-two in `ml-dsa` `use_hint` when `r0 = 0` (FIPS 204 Alg. 40 deviation), patched in `>= 0.1.0-rc.5`.

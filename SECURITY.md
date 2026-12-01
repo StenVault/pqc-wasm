@@ -35,14 +35,15 @@ We aim to acknowledge reports within **48 hours** and provide a fix or mitigatio
 
 ## Security Measures
 
-- **Constant-time operations**: RustCrypto's `subtle` crate, preserved through WASM compilation
+- **Constant time**: RustCrypto writes `ml-kem` and `ml-dsa` to run in constant time, with `ctutils` for selections and comparisons. This package relies on that and has not verified it on the final `.wasm` (see Known Limitations).
 - **Memory wiping**: JavaScript can read a WASM module's memory at any time, so nothing secret is left there after a call. A small global allocator zeroes every heap block before freeing it (input copies, values handed to JavaScript, the crates' keys), and each operation then overwrites the part of the stack it used. `tests/memory.ts` scans the memory after every operation for keys, seeds and shared secrets.
 - **Supply chain**: `Cargo.lock` committed, `cargo audit` runs before every CI build
 - **Trusted Publishing**: npm packages published via OIDC (no static tokens), with `--provenance` attestation
-- **Dependency monitoring**: Dependabot checks Rust crates daily for new advisories
+- **Dependency monitoring**: Dependabot opens update pull requests for Rust crates daily. Every Monday, `audit.yml` runs `cargo audit` and `npm audit` and lists upstream releases not yet reviewed.
 
 ## Known Limitations
 
+- **Constant time is not verified on the final `.wasm`**: the code passes through LLVM and then the engine's WebAssembly compilers (Liftoff and TurboFan in V8), and any of them could turn constant-time Rust into secret-dependent branches or memory accesses. The `.wasm` has not been inspected for them. `npm run test:timing` is a dudect-style Welch t-test of decapsulation (valid against invalid ciphertexts) and signing (a fixed seed against random seeds), at both parameter sets, in Node 24: it fails at |t| ≥ 4.5, and a control that must exceed |t| = 10 shows the test can see a difference. It measures total time on one engine and machine only, so it cannot see cache effects, other engines, or differences below about 0.3 µs.
 - **JS-side memory**: The keys, seeds and shared secrets returned to JavaScript are ordinary `Uint8Array`s. The caller should overwrite them (`fill(0)`) when done, and even then the garbage collector may have kept copies that no code can reach or wipe.
 - **No independent audit**: Neither RustCrypto nor this wrapper have been independently audited.
 

@@ -25,7 +25,7 @@ wasm-pack build --target nodejs  --release --out-dir pkg-nodejs
 
 ```bash
 cargo test                 # Rust unit tests (native target)
-npm test                   # interop, FIPS 203 input checks, Wycheproof vectors and memory wiping, against the pkg-nodejs build
+npm test                   # copies of secrets in the JS layer (fake bindings), then interop, FIPS 203 input checks, Wycheproof vectors and memory wiping against the pkg-nodejs build
 npm run test:fips203-scan  # every single-byte change of one public key per ML-KEM parameter set, checked against noble
 npm run test:timing        # dudect-style timing test of decapsulation and signing, not part of npm test
 ```
@@ -119,7 +119,7 @@ Consumer (StenVault)
     ↓ imports from "@stenvault/pqc-wasm"
 index.browser.ts / index.node.ts   ← ensurePqcInit() + re-export
     ↓
-core.ts                             ← free() in try/finally, param order normalization
+core.ts                             ← free() in try/finally, param order normalization, each getter read once and returned as is
     ↓
 pkg-bundler/ or pkg-nodejs/         ← wasm-bindgen generated bindings
     ↓
@@ -142,7 +142,7 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 ## Security
 
 - **Constant time**: RustCrypto writes `ml-kem` and `ml-dsa` to run in constant time, with `ctutils`. Whether the compiled `.wasm` keeps that is not verified (see SECURITY.md, Known Limitations). `npm run test:timing` finds no timing difference between valid and invalid ciphertexts in decapsulation, or between seeds in signing, in Node 24.
-- **Memory wiping**: every heap block is zeroed before it is freed, and each operation then overwrites the part of the stack it used, so no secret key, seed or shared secret is left in the module's memory after a call. `tests/memory.ts` scans the memory after every operation. The `Uint8Array`s returned to JavaScript are the caller's to overwrite.
+- **Memory wiping**: every heap block is zeroed before it is freed, and each operation then overwrites the part of the stack it used, so no secret key, seed or shared secret is left in the module's memory after a call. `tests/memory.ts` scans the memory after every operation. Each secret leaves the module's memory once, as the `Uint8Array` returned to the caller, and the package keeps no other copy (`tests/core.ts`): that array is the one to overwrite with `fill(0)` when done. This keeps the copies down but is not a full guarantee: the JavaScript engine's garbage collector and JIT may copy the bytes where no code can reach them. In V8, for example, small arrays such as 32-byte secrets live inside the JavaScript heap, which the garbage collector moves.
 - **FIPS 203 input checks**: `encapsulate` runs the §7.2 modulus check; `decapsulate` runs the §7.3 hash check, then the §7.2 check on the public key inside the secret key. `ml-kem` 0.3 runs the same checks; this package runs its own first, so the errors do not depend on the crate.
 - **No audit**: Neither RustCrypto nor this wrapper have been independently audited.
 - **CVE-2026-22705**: Timing side-channel in `ml-dsa` Decompose function, patched in `>= 0.1.0-rc.3` (Barrett reduction).

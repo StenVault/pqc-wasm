@@ -6,7 +6,15 @@
 // This file is imported by index.browser.ts and index.node.ts, which each
 // provide their own ensurePqcInit() before delegating here.
 
-import type { KemKeyPair, EncapsulateResult, SignatureKeyPair } from './types.js'
+import type {
+  KemKeyPair,
+  EncapsulateResult,
+  SignatureKeyPair,
+  Kem,
+  KemName,
+  SignatureScheme,
+  SignatureName,
+} from './types.js'
 
 // The WASM bindings — injected by the index files after init
 type WasmBindings = typeof import('../pkg-bundler/stenvault_pqc.js')
@@ -22,11 +30,20 @@ function getWasm(): WasmBindings {
   return wasm
 }
 
-// ── ML-KEM-768 ──────────────────────────────────────────────────────────────
+// ── ML-KEM ──────────────────────────────────────────────────────────────────
 
-export function generateKemKeyPairCore(): KemKeyPair {
+function kemBindings(name: KemName) {
   const w = getWasm()
-  const kp = w.ml_kem_768_generate()
+  switch (name) {
+    case 'ML-KEM-768':
+      return { generate: w.ml_kem_768_generate, encapsulate: w.ml_kem_768_encapsulate, decapsulate: w.ml_kem_768_decapsulate }
+    case 'ML-KEM-1024':
+      return { generate: w.ml_kem_1024_generate, encapsulate: w.ml_kem_1024_encapsulate, decapsulate: w.ml_kem_1024_decapsulate }
+  }
+}
+
+export function generateKemKeyPairCore(name: KemName): KemKeyPair {
+  const kp = kemBindings(name).generate()
   try {
     return {
       publicKey: new Uint8Array(kp.encapsulation_key),
@@ -37,9 +54,8 @@ export function generateKemKeyPairCore(): KemKeyPair {
   }
 }
 
-export function encapsulateCore(publicKey: Uint8Array): EncapsulateResult {
-  const w = getWasm()
-  const result = w.ml_kem_768_encapsulate(publicKey)
+export function encapsulateCore(publicKey: Uint8Array, name: KemName): EncapsulateResult {
+  const result = kemBindings(name).encapsulate(publicKey)
   try {
     return {
       ciphertext: new Uint8Array(result.ciphertext),
@@ -50,10 +66,9 @@ export function encapsulateCore(publicKey: Uint8Array): EncapsulateResult {
   }
 }
 
-export function decapsulateCore(ciphertext: Uint8Array, secretKey: Uint8Array): Uint8Array {
-  const w = getWasm()
+export function decapsulateCore(ciphertext: Uint8Array, secretKey: Uint8Array, name: KemName): Uint8Array {
   // Rust API: (dk, ct) — we receive (ct, sk) from StenVault convention
-  const result = w.ml_kem_768_decapsulate(secretKey, ciphertext)
+  const result = kemBindings(name).decapsulate(secretKey, ciphertext)
   try {
     return new Uint8Array(result.shared_secret)
   } finally {
@@ -61,11 +76,20 @@ export function decapsulateCore(ciphertext: Uint8Array, secretKey: Uint8Array): 
   }
 }
 
-// ── ML-DSA-65 ───────────────────────────────────────────────────────────────
+// ── ML-DSA ──────────────────────────────────────────────────────────────────
 
-export function generateSignatureKeyPairCore(): SignatureKeyPair {
+function dsaBindings(name: SignatureName) {
   const w = getWasm()
-  const kp = w.ml_dsa_65_generate()
+  switch (name) {
+    case 'ML-DSA-65':
+      return { generate: w.ml_dsa_65_generate, sign: w.ml_dsa_65_sign, verify: w.ml_dsa_65_verify }
+    case 'ML-DSA-87':
+      return { generate: w.ml_dsa_87_generate, sign: w.ml_dsa_87_sign, verify: w.ml_dsa_87_verify }
+  }
+}
+
+export function generateSignatureKeyPairCore(name: SignatureName): SignatureKeyPair {
+  const kp = dsaBindings(name).generate()
   try {
     return {
       publicKey: new Uint8Array(kp.verifying_key),
@@ -76,14 +100,50 @@ export function generateSignatureKeyPairCore(): SignatureKeyPair {
   }
 }
 
-export function signCore(message: Uint8Array, secretKey: Uint8Array): Uint8Array {
-  const w = getWasm()
+export function signCore(message: Uint8Array, secretKey: Uint8Array, name: SignatureName): Uint8Array {
   // Rust API: (sk, msg) — we receive (msg, sk) from StenVault convention
-  return new Uint8Array(w.ml_dsa_65_sign(secretKey, message))
+  return new Uint8Array(dsaBindings(name).sign(secretKey, message))
 }
 
-export function verifyCore(message: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): boolean {
-  const w = getWasm()
+export function verifyCore(message: Uint8Array, signature: Uint8Array, publicKey: Uint8Array, name: SignatureName): boolean {
   // Rust API: (vk, msg, sig) — we receive (msg, sig, pk) from StenVault convention
-  return w.ml_dsa_65_verify(publicKey, message, signature)
+  return dsaBindings(name).verify(publicKey, message, signature)
+}
+
+// ── Per-level objects ───────────────────────────────────────────────────────
+
+export function kemFor(name: KemName, ready: () => void): Kem {
+  return Object.freeze({
+    name,
+    async generateKeyPair() {
+      ready()
+      return generateKemKeyPairCore(name)
+    },
+    async encapsulate(publicKey: Uint8Array) {
+      ready()
+      return encapsulateCore(publicKey, name)
+    },
+    async decapsulate(ciphertext: Uint8Array, secretKey: Uint8Array) {
+      ready()
+      return decapsulateCore(ciphertext, secretKey, name)
+    },
+  })
+}
+
+export function signatureSchemeFor(name: SignatureName, ready: () => void): SignatureScheme {
+  return Object.freeze({
+    name,
+    async generateKeyPair() {
+      ready()
+      return generateSignatureKeyPairCore(name)
+    },
+    async sign(message: Uint8Array, secretKey: Uint8Array) {
+      ready()
+      return signCore(message, secretKey, name)
+    },
+    async verify(message: Uint8Array, signature: Uint8Array, publicKey: Uint8Array) {
+      ready()
+      return verifyCore(message, signature, publicKey, name)
+    },
+  })
 }

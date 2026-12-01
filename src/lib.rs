@@ -1,12 +1,86 @@
 //! Post-quantum WebAssembly bindings for ML-KEM-768 (FIPS 203) and
 //! ML-DSA-65 (FIPS 204), wrapping the RustCrypto `ml-kem` and `ml-dsa` crates.
 
-#![forbid(unsafe_code)]
+// The allocator below is the only unsafe code, and it stays in its own module.
+#![deny(unsafe_code)]
 
 use getrandom::SysRng;
 use rand_core::{CryptoRng, TryCryptoRng, UnwrapErr};
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+// ── Memory wiping ──────────────────────────────────────────────────────────
+
+// JavaScript can read the module's linear memory at any time, and freed
+// memory keeps its bytes until reused. Secrets pass through freed heap blocks
+// (input copies, getter clones, the crates' boxed keys), so every block is
+// wiped before it goes back to the allocator.
+#[allow(unsafe_code)]
+mod wiping_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use std::alloc::System;
+    use zeroize::Zeroize;
+
+    pub struct WipingAlloc;
+
+    // SAFETY: each method forwards to System with the layout it was given.
+    // The only addition is zeroing a block its owner is about to free.
+    unsafe impl GlobalAlloc for WipingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: same contract as the caller's.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: same contract as the caller's.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller owns `layout.size()` bytes at `ptr` until the
+            // block is freed. zeroize's volatile writes are not optimized out.
+            unsafe { core::slice::from_raw_parts_mut(ptr, layout.size()) }.zeroize();
+            // SAFETY: same contract as the caller's.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        // System's realloc can move the block and free the old one unwiped,
+        // or shrink in place and leave the tail, so: allocate, copy, wipe, free.
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            // SAFETY: realloc's contract makes `new_size` a valid size for
+            // `layout.align()`.
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            // SAFETY: `new_layout` has a non-zero size, as realloc requires.
+            let new_ptr = unsafe { self.alloc(new_layout) };
+            if !new_ptr.is_null() {
+                // SAFETY: both blocks are live, distinct, and at least this long.
+                unsafe { core::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size)) };
+                // SAFETY: `ptr` was allocated with `layout` and is not used again.
+                unsafe { self.dealloc(ptr, layout) };
+            }
+            new_ptr
+        }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: wiping_alloc::WipingAlloc = wiping_alloc::WipingAlloc;
+
+// The Rust code runs on a shadow stack in linear memory too, and a returned
+// call leaves its frames there: keys, seeds, intermediate values. So each
+// export runs its operation in a function that is never inlined, then calls
+// this at the same depth to overwrite the stack that operation used. The sizes
+// leave room over what the operations use (about 26 KB for ML-KEM, 138 KB for
+// ML-DSA signing); tests/memory.ts fails if a secret is left behind.
+const KEM_STACK_WIPE_WORDS: usize = 64 * 1024 / 8;
+const DSA_STACK_WIPE_WORDS: usize = 256 * 1024 / 8;
+
+#[inline(never)]
+fn wipe_stack<const WORDS: usize>() {
+    let mut area = [0u64; WORDS];
+    area.zeroize();
+    core::hint::black_box(&area);
+}
 
 // ── ML-KEM-768 (FIPS 203) ──────────────────────────────────────────────────
 
@@ -59,11 +133,18 @@ impl MlKem768EncapResult {
 }
 
 /// Generate a fresh ML-KEM-768 key pair using OS randomness.
+#[wasm_bindgen]
+pub fn ml_kem_768_generate() -> MlKem768KeyPair {
+    let key_pair = generate_768();
+    wipe_stack::<KEM_STACK_WIPE_WORDS>();
+    key_pair
+}
+
 // ml-kem 0.3 deprecates the 2400-byte expanded decapsulation key in favour of
 // the 64-byte seed, but callers store expanded keys, so this API keeps them.
 #[allow(deprecated)]
-#[wasm_bindgen]
-pub fn ml_kem_768_generate() -> MlKem768KeyPair {
+#[inline(never)]
+fn generate_768() -> MlKem768KeyPair {
     use ml_kem::{ExpandedKeyEncoding, Kem, KeyExport, MlKem768};
 
     // A getrandom failure panics, as it did with rand_core 0.6's OsRng.
@@ -78,11 +159,14 @@ pub fn ml_kem_768_generate() -> MlKem768KeyPair {
 /// Encapsulate a fresh shared secret to a 1184-byte encapsulation key.
 #[wasm_bindgen]
 pub fn ml_kem_768_encapsulate(ek_bytes: &[u8]) -> Result<MlKem768EncapResult, JsError> {
-    encapsulate_768(ek_bytes, &mut UnwrapErr(SysRng)).map_err(JsError::new)
+    let result = encapsulate_768(ek_bytes, &mut UnwrapErr(SysRng));
+    wipe_stack::<KEM_STACK_WIPE_WORDS>();
+    result.map_err(JsError::new)
 }
 
 // Split from the export so native tests can pin the randomness and read the
 // error: JsError cannot be constructed outside wasm32.
+#[inline(never)]
 fn encapsulate_768(
     ek_bytes: &[u8],
     rng: &mut impl CryptoRng,
@@ -145,12 +229,15 @@ impl MlKem768DecapResult {
 /// Decapsulate a 1088-byte ciphertext with a 2400-byte decapsulation key.
 #[wasm_bindgen]
 pub fn ml_kem_768_decapsulate(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResult, JsError> {
-    decapsulate_768(dk_bytes, ct_bytes).map_err(JsError::new)
+    let result = decapsulate_768(dk_bytes, ct_bytes);
+    wipe_stack::<KEM_STACK_WIPE_WORDS>();
+    result.map_err(JsError::new)
 }
 
 // Split from the export so native tests can read the error. Expanded keys are
-// deprecated in ml-kem 0.3; see ml_kem_768_generate.
+// deprecated in ml-kem 0.3; see generate_768.
 #[allow(deprecated)]
+#[inline(never)]
 fn decapsulate_768(dk_bytes: &[u8], ct_bytes: &[u8]) -> Result<MlKem768DecapResult, &'static str> {
     use ml_kem::{Ciphertext, Decapsulate, DecapsulationKey768, ExpandedDecapsulationKey, MlKem768};
 
@@ -229,6 +316,13 @@ impl MlDsa65KeyPair {
 /// Generate a fresh ML-DSA-65 key pair from 32 random seed bytes.
 #[wasm_bindgen]
 pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
+    let key_pair = generate_65();
+    wipe_stack::<DSA_STACK_WIPE_WORDS>();
+    key_pair
+}
+
+#[inline(never)]
+fn generate_65() -> MlDsa65KeyPair {
     use ml_dsa::{B32, MlDsa65, SigningKey};
     use ml_dsa::signature::Keypair;
 
@@ -252,7 +346,9 @@ pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
 /// Sign `message` with a 32-byte ML-DSA-65 seed, returning a 3309-byte signature.
 #[wasm_bindgen]
 pub fn ml_dsa_65_sign(sk_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, JsError> {
-    sign_65(sk_bytes, message, &mut SysRng).map_err(|e| JsError::new(&e))
+    let result = sign_65(sk_bytes, message, &mut SysRng);
+    wipe_stack::<DSA_STACK_WIPE_WORDS>();
+    result.map_err(|e| JsError::new(&e))
 }
 
 // Split from the export so native tests can pin the randomness and read the
@@ -260,6 +356,7 @@ pub fn ml_dsa_65_sign(sk_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, JsErro
 // every signature, so a fault or a side channel cannot be lined up across two
 // signings of the same message. With all-zero bytes it is the deterministic
 // variant this package used before 0.4.0. A getrandom failure is an error.
+#[inline(never)]
 fn sign_65(
     sk_bytes: &[u8],
     message: &[u8],
@@ -271,12 +368,14 @@ fn sign_65(
         return Err("invalid signing key length: expected 32 bytes".into());
     }
 
-    let seed_arr: [u8; 32] = sk_bytes
+    let mut seed_arr: [u8; 32] = sk_bytes
         .try_into()
         .map_err(|_| "invalid signing key seed encoding")?;
-    let seed = B32::from(seed_arr);
+    let mut seed = B32::from(seed_arr);
+    seed_arr.zeroize();
 
     let sk = SigningKey::<MlDsa65>::from_seed(&seed);
+    seed.zeroize();
     let sig = sk
         .expanded_key()
         .sign_randomized(message, &[], rng)

@@ -662,3 +662,95 @@ for_each_dsa_level!(
     failed_randomness_is_an_error_not_a_panic,
     wrong_lengths_are_still_rejected,
 );
+
+// ── Wiping allocator ───────────────────────────────────────────────────────
+
+// The crate's only unsafe code. These tests call it directly and through
+// collections, so Miri can check it for undefined behaviour:
+//   cargo +nightly miri test --target x86_64-unknown-linux-gnu allocator
+// On a Windows target Miri interprets std's System allocator, which reads a
+// header just before an over-aligned block; Stacked Borrows rejects that read
+// under any allocator that wraps System, even one that only forwards calls.
+#[allow(unsafe_code)]
+mod allocator {
+    use crate::wiping_alloc::WipingAlloc;
+    use core::alloc::{GlobalAlloc, Layout};
+
+    const ALIGNS: [usize; 5] = [1, 8, 16, 64, 4096];
+    const SIZES: [usize; 6] = [1, 7, 64, 1000, 4096, 20_000];
+
+    fn pattern(len: usize, seed: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 31 + seed) as u8).collect()
+    }
+
+    #[test]
+    fn allocator_realloc_keeps_data_and_alignment() {
+        for align in ALIGNS {
+            for from in SIZES {
+                for to in SIZES {
+                    let data = pattern(from, align + to);
+                    let old = Layout::from_size_align(from, align).unwrap();
+                    let new = Layout::from_size_align(to, align).unwrap();
+                    // SAFETY: each block is used within its layout and freed once,
+                    // with the layout it has at that point.
+                    unsafe {
+                        let block = WipingAlloc.alloc(old);
+                        assert!(!block.is_null());
+                        assert_eq!(block as usize % align, 0);
+                        block.copy_from_nonoverlapping(data.as_ptr(), from);
+
+                        let moved = WipingAlloc.realloc(block, old, to);
+                        assert!(!moved.is_null());
+                        assert_eq!(moved as usize % align, 0, "align {align}, {from} -> {to}");
+                        let kept = from.min(to);
+                        assert_eq!(
+                            core::slice::from_raw_parts(moved, kept),
+                            &data[..kept],
+                            "align {align}, {from} -> {to}"
+                        );
+                        WipingAlloc.dealloc(moved, new);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allocator_alloc_zeroed_is_zero() {
+        for align in ALIGNS {
+            for size in SIZES {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                // SAFETY: the block is read within its layout, then freed once.
+                unsafe {
+                    let block = WipingAlloc.alloc_zeroed(layout);
+                    assert!(!block.is_null());
+                    assert!(core::slice::from_raw_parts(block, size).iter().all(|&b| b == 0));
+                    WipingAlloc.dealloc(block, layout);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allocator_backs_growing_and_shrinking_collections() {
+        // These go through the global allocator: growth reallocates, and
+        // shrink_to_fit and drop free.
+        let mut bytes = Vec::new();
+        for i in 0..20_000usize {
+            bytes.push(i as u8);
+        }
+        bytes.truncate(100);
+        bytes.shrink_to_fit();
+        assert_eq!(bytes, (0..100usize).map(|i| i as u8).collect::<Vec<_>>());
+
+        let mut text = String::with_capacity(1);
+        for i in 0..1000 {
+            text.push_str(&i.to_string());
+        }
+        assert!(text.starts_with("0123456789101112"));
+        drop(text);
+
+        let boxed: Box<[u64]> = (0..512u64).collect();
+        assert_eq!(boxed.iter().sum::<u64>(), 511 * 512 / 2);
+    }
+}

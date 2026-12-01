@@ -3,17 +3,20 @@
 // boxed keys) and not on the shadow stack the Rust code ran on.
 //
 // The secrets searched for are byte strings that exist as such in memory:
-//   ML-KEM-768: windows of dk_PKE and z from the 2400-byte secret key, and the
-//               32-byte shared secret
-//   ML-DSA-65:  the 32-byte signing seed, and K, the 32-byte secret key part
-//               (FIPS 204 skEncode: rho ‖ K ‖ tr ‖ s1 ‖ s2 ‖ t0) that signing
-//               keeps as bytes
+//   ML-KEM: windows of dk_PKE and z from the expanded secret key, and the
+//           32-byte shared secret
+//   ML-DSA: the 32-byte signing seed, and K, the 32-byte secret key part
+//           (FIPS 204 skEncode: rho ‖ K ‖ tr ‖ s1 ‖ s2 ‖ t0) that signing
+//           keeps as bytes
+// Every operation runs at every parameter set.
 // Values the crates hold in other forms (decoded polynomials, NTT vectors) are
-// not searched for. Copies on the JavaScript side are the caller's to manage.
+// not searched for by value. Instead, every operation must keep its stack use
+// within the area its export wipes afterwards, which covers them whatever
+// their form. Copies on the JavaScript side are the caller's to manage.
 //
 // Run with: npx tsx tests/memory.ts
 
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
 
 // The nodejs glue keeps its instance private; capture it as it is created.
 let memory: WebAssembly.Memory | undefined
@@ -55,42 +58,90 @@ function expectWiped(operation: string, secrets: Record<string, Uint8Array>): vo
   check(left.length === 0, `${operation}: no copy of ${Object.keys(secrets).join(', ')} left in wasm memory${left.length ? ` — found ${where} (memory is ${wasmMemory.buffer.byteLength} bytes)` : ''}`)
 }
 
+// The shadow stack is the first 1 MiB of linear memory (wasm-ld's stack-first
+// layout) and grows down from its top, so between calls nothing lives below
+// the top. Filled with a marker before a call, it shows the deepest byte the
+// call wrote: its own frames, or the wipe that follows them. A write deeper
+// than the wiped area means part of the call's stack was left as it was.
+const STACK_TOP = 0x100000
+const MARKER = 0xa5
+// Must match each parameter set's STACK_WIPE_WORDS in src/lib.rs.
+const WIPE: Record<string, number> = {
+  'ML-KEM-768': 64 * 1024,
+  'ML-KEM-1024': 96 * 1024,
+  'ML-DSA-65': 256 * 1024,
+  'ML-DSA-87': 384 * 1024,
+}
+// The export's and the generated shim's frames sit above the wiped area.
+const FRAMES_ABOVE = 4 * 1024
+
+function markStack(): void {
+  new Uint8Array(wasmMemory.buffer, 0, STACK_TOP).fill(MARKER)
+}
+
+function deepestStackWrite(): number {
+  const stack = new Uint8Array(wasmMemory.buffer, 0, STACK_TOP)
+  let lowest = 0
+  while (lowest < STACK_TOP && stack[lowest] === MARKER) lowest++
+  return STACK_TOP - lowest
+}
+
+async function withinWipe<T>(scheme: string, operation: string, run: () => Promise<T>): Promise<T> {
+  const wipe = WIPE[scheme]
+  markStack()
+  const result = await run()
+  const deepest = deepestStackWrite()
+  check(
+    deepest >= wipe && deepest <= wipe + FRAMES_ABOVE,
+    `${scheme} ${operation}: stack use stays within the ${wipe / 1024} KiB it wipes (deepest write ${(deepest / 1024).toFixed(1)} KiB below the top)`,
+  )
+  return result
+}
+
+// dk = dk_PKE ‖ ek ‖ H(ek) ‖ z, with dk_PKE 384k bytes (FIPS 203 Algorithm 16).
 function dkSecrets(dk: Uint8Array): Record<string, Uint8Array> {
+  const pke = (dk.length - 96) / 2
   return {
-    'dk_PKE[0..32]': dk.slice(0, 32),
-    'dk_PKE[560..592]': dk.slice(560, 592),
-    'dk_PKE[1120..1152]': dk.slice(1120, 1152),
-    z: dk.slice(2368, 2400),
+    'dk_PKE start': dk.slice(0, 32),
+    'dk_PKE middle': dk.slice(pke / 2, pke / 2 + 32),
+    'dk_PKE end': dk.slice(pke - 32, pke),
+    z: dk.slice(dk.length - 32),
   }
 }
 
 // K is at [32, 64) of the expanded signing key (FIPS 204 Algorithm 24).
-function signingSecrets(seed: Uint8Array): Record<string, Uint8Array> {
-  return { seed: seed.slice(), K: ml_dsa65.keygen(seed).secretKey.slice(32, 64) }
+function signingSecrets(seed: Uint8Array, noble: typeof ml_dsa65): Record<string, Uint8Array> {
+  return { seed: seed.slice(), K: noble.keygen(seed).secretKey.slice(32, 64) }
 }
 
 async function main(): Promise<void> {
   console.log('=== Secrets left in wasm memory ===\n')
   const message = new TextEncoder().encode('memory scan')
 
-  for (let round = 0; round < 3; round++) {
-    console.log(`--- round ${round + 1} ---`)
-    const kem = await pqc.generateKemKeyPair()
-    expectWiped('generateKemKeyPair', dkSecrets(kem.secretKey))
+  const schemes = [
+    [pqc.mlKem768, pqc.mlDsa65, ml_dsa65],
+    [pqc.mlKem1024, pqc.mlDsa87, ml_dsa87],
+  ] as const
+  for (const [kemScheme, dsaScheme, noble] of schemes) {
+    for (let round = 0; round < 3; round++) {
+      console.log(`--- ${kemScheme.name} and ${dsaScheme.name}, round ${round + 1} ---`)
+      const kem = await withinWipe(kemScheme.name, 'generateKeyPair', () => kemScheme.generateKeyPair())
+      expectWiped(`${kemScheme.name} generateKeyPair`, dkSecrets(kem.secretKey))
 
-    const sent = await pqc.encapsulate(kem.publicKey)
-    expectWiped('encapsulate', { 'shared secret': sent.sharedSecret })
+      const sent = await withinWipe(kemScheme.name, 'encapsulate', () => kemScheme.encapsulate(kem.publicKey))
+      expectWiped(`${kemScheme.name} encapsulate`, { 'shared secret': sent.sharedSecret })
 
-    const received = await pqc.decapsulate(sent.ciphertext, kem.secretKey)
-    expectWiped('decapsulate', { ...dkSecrets(kem.secretKey), 'shared secret': received })
+      const received = await withinWipe(kemScheme.name, 'decapsulate', () => kemScheme.decapsulate(sent.ciphertext, kem.secretKey))
+      expectWiped(`${kemScheme.name} decapsulate`, { ...dkSecrets(kem.secretKey), 'shared secret': received })
 
-    const dsa = await pqc.generateSignatureKeyPair()
-    expectWiped('generateSignatureKeyPair', signingSecrets(dsa.secretKey))
+      const dsa = await withinWipe(dsaScheme.name, 'generateKeyPair', () => dsaScheme.generateKeyPair())
+      expectWiped(`${dsaScheme.name} generateKeyPair`, signingSecrets(dsa.secretKey, noble))
 
-    const signature = await pqc.sign(message, dsa.secretKey)
-    expectWiped('sign', signingSecrets(dsa.secretKey))
+      const signature = await withinWipe(dsaScheme.name, 'sign', () => dsaScheme.sign(message, dsa.secretKey))
+      expectWiped(`${dsaScheme.name} sign`, signingSecrets(dsa.secretKey, noble))
 
-    check(await pqc.verify(message, signature, dsa.publicKey), 'the signature verifies (verify handles no secret)')
+      check(await dsaScheme.verify(message, signature, dsa.publicKey), `${dsaScheme.name}: the signature verifies (verify handles no secret)`)
+    }
   }
 
   if (failures > 0) {

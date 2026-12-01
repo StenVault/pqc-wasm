@@ -3,7 +3,8 @@
 // These tests validate:
 // 1. Self-roundtrip: generate → encapsulate → decapsulate returns same shared secret
 // 2. Self-roundtrip: generate → sign → verify returns true
-// 3. Cross-library interop with @openforge-sh/liboqs (4 directions)
+// 3. Cross-library interop with @openforge-sh/liboqs (4 directions), at both
+//    parameter sets of ML-KEM and ML-DSA
 //
 // Run with: npx tsx tests/interop.ts
 // Requires both @stenvault/pqc-wasm (built) and @openforge-sh/liboqs installed
@@ -15,8 +16,14 @@ import {
   generateSignatureKeyPair,
   sign,
   verify,
+  mlKem768,
+  mlKem1024,
+  mlDsa65,
+  mlDsa87,
+  type Kem,
+  type SignatureScheme,
 } from '../src/index.node.js'
-import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js'
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -79,6 +86,32 @@ async function testDsaSelfRoundtrip(): Promise<void> {
   )
 }
 
+async function testLevel5SelfRoundtrip(): Promise<void> {
+  const kp = await mlKem1024.generateKeyPair()
+  assert(kp.publicKey.length === 1568, 'ML-KEM-1024 public key is 1568 bytes')
+  assert(kp.secretKey.length === 3168, 'ML-KEM-1024 secret key is 3168 bytes')
+  const { ciphertext, sharedSecret } = await mlKem1024.encapsulate(kp.publicKey)
+  assert(ciphertext.length === 1568, 'ML-KEM-1024 ciphertext is 1568 bytes')
+  assert(sharedSecret.length === 32, 'ML-KEM-1024 shared secret is 32 bytes')
+  assert(arraysEqual(sharedSecret, await mlKem1024.decapsulate(ciphertext, kp.secretKey)), 'ML-KEM-1024 self-roundtrip: shared secrets match')
+
+  const sigKp = await mlDsa87.generateKeyPair()
+  assert(sigKp.publicKey.length === 2592, 'ML-DSA-87 public key is 2592 bytes')
+  assert(sigKp.secretKey.length === 32, 'ML-DSA-87 secret key seed is 32 bytes')
+  const message = new TextEncoder().encode('StenVault interop test message')
+  const signature = await mlDsa87.sign(message, sigKp.secretKey)
+  assert(signature.length === 4627, 'ML-DSA-87 signature is 4627 bytes')
+  assert(await mlDsa87.verify(message, signature, sigKp.publicKey), 'ML-DSA-87 self-roundtrip: signature verifies')
+  const tampered = new TextEncoder().encode('StenVault interop test message!')
+  assert(!(await mlDsa87.verify(tampered, signature, sigKp.publicKey)), 'ML-DSA-87 self-roundtrip: tampered message rejects')
+  const again = await mlDsa87.sign(message, sigKp.secretKey)
+  assert(!arraysEqual(signature, again), 'ML-DSA-87 hedged: two signatures of the same message differ')
+  assert(
+    ml_dsa87.verify(signature, message, sigKp.publicKey) && ml_dsa87.verify(again, message, sigKp.publicKey),
+    'ML-DSA-87 hedged: @noble/post-quantum verifies both signatures',
+  )
+}
+
 // ── Input validation tests ─────────────────────────────────────────────────
 // These guard the length checks added in src/lib.rs so they don't regress
 // silently. Every wasm-exported entry point that takes a byte slice rejects
@@ -128,17 +161,17 @@ async function testInputValidation(): Promise<void> {
 }
 
 // ── Cross-library interop tests (requires @openforge-sh/liboqs) ────────────
-// These tests cover the 4 mandatory directions from the plan:
+// These tests cover 4 directions, at each parameter set:
 //
-// ML-KEM-768:
+// ML-KEM:
 // 1. Generate with openforge → encapsulate with RustCrypto → decapsulate with openforge
 // 2. Generate with RustCrypto → encapsulate with openforge → decapsulate with RustCrypto
 //
-// ML-DSA-65:
+// ML-DSA:
 // 3. Sign with openforge → verify with RustCrypto
 // 4. Sign with RustCrypto → verify with openforge
 
-async function testCrossLibraryKem(): Promise<void> {
+async function testCrossLibraryKem(kem: Kem, factory: string): Promise<void> {
   let liboqs: any
   try {
     liboqs = await import('@openforge-sh/liboqs')
@@ -149,14 +182,14 @@ async function testCrossLibraryKem(): Promise<void> {
 
   // Direction 1: openforge keygen → RustCrypto encap → openforge decap
   {
-    const instance = await liboqs.createMLKEM768()
+    const instance = await liboqs[factory]()
     try {
       const kp = instance.generateKeyPair()
-      const { ciphertext, sharedSecret } = await encapsulate(kp.publicKey)
+      const { ciphertext, sharedSecret } = await kem.encapsulate(kp.publicKey)
       const decrypted = instance.decapsulate(ciphertext, kp.secretKey)
       assert(
         arraysEqual(sharedSecret, new Uint8Array(decrypted)),
-        'Cross KEM direction 1: openforge keygen → RustCrypto encap → openforge decap'
+        `Cross ${kem.name} direction 1: openforge keygen → RustCrypto encap → openforge decap`
       )
     } finally {
       instance.destroy()
@@ -165,14 +198,14 @@ async function testCrossLibraryKem(): Promise<void> {
 
   // Direction 2: RustCrypto keygen → openforge encap → RustCrypto decap
   {
-    const kp = await generateKemKeyPair()
-    const instance = await liboqs.createMLKEM768()
+    const kp = await kem.generateKeyPair()
+    const instance = await liboqs[factory]()
     try {
       const { ciphertext, sharedSecret } = instance.encapsulate(kp.publicKey)
-      const decrypted = await decapsulate(new Uint8Array(ciphertext), kp.secretKey)
+      const decrypted = await kem.decapsulate(new Uint8Array(ciphertext), kp.secretKey)
       assert(
         arraysEqual(new Uint8Array(sharedSecret), decrypted),
-        'Cross KEM direction 2: RustCrypto keygen → openforge encap → RustCrypto decap'
+        `Cross ${kem.name} direction 2: RustCrypto keygen → openforge encap → RustCrypto decap`
       )
     } finally {
       instance.destroy()
@@ -180,7 +213,7 @@ async function testCrossLibraryKem(): Promise<void> {
   }
 }
 
-async function testCrossLibraryDsa(): Promise<void> {
+async function testCrossLibraryDsa(dsa: SignatureScheme, factory: string): Promise<void> {
   let liboqs: any
   try {
     liboqs = await import('@openforge-sh/liboqs')
@@ -193,12 +226,12 @@ async function testCrossLibraryDsa(): Promise<void> {
 
   // Direction 3: openforge sign → RustCrypto verify
   {
-    const instance = await liboqs.createMLDSA65()
+    const instance = await liboqs[factory]()
     try {
       const kp = instance.generateKeyPair()
       const signature = instance.sign(message, kp.secretKey)
-      const valid = await verify(message, new Uint8Array(signature), new Uint8Array(kp.publicKey))
-      assert(valid, 'Cross DSA direction 3: openforge sign → RustCrypto verify')
+      const valid = await dsa.verify(message, new Uint8Array(signature), new Uint8Array(kp.publicKey))
+      assert(valid, `Cross ${dsa.name} direction 3: openforge sign → RustCrypto verify`)
     } finally {
       instance.destroy()
     }
@@ -206,12 +239,12 @@ async function testCrossLibraryDsa(): Promise<void> {
 
   // Direction 4: RustCrypto sign → openforge verify
   {
-    const kp = await generateSignatureKeyPair()
-    const signature = await sign(message, kp.secretKey)
-    const instance = await liboqs.createMLDSA65()
+    const kp = await dsa.generateKeyPair()
+    const signature = await dsa.sign(message, kp.secretKey)
+    const instance = await liboqs[factory]()
     try {
       const valid = instance.verify(message, signature, kp.publicKey)
-      assert(valid, 'Cross DSA direction 4: RustCrypto sign → openforge verify')
+      assert(valid, `Cross ${dsa.name} direction 4: RustCrypto sign → openforge verify`)
     } finally {
       instance.destroy()
     }
@@ -229,14 +262,21 @@ async function main(): Promise<void> {
   console.log('\n--- ML-DSA-65 self-roundtrip ---')
   await testDsaSelfRoundtrip()
 
+  console.log('\n--- ML-KEM-1024 and ML-DSA-87 self-roundtrip ---')
+  await testLevel5SelfRoundtrip()
+
   console.log('\n--- Input validation (negative tests) ---')
   await testInputValidation()
 
-  console.log('\n--- ML-KEM-768 cross-library ---')
-  await testCrossLibraryKem()
+  for (const [kem, factory] of [[mlKem768, 'createMLKEM768'], [mlKem1024, 'createMLKEM1024']] as const) {
+    console.log(`\n--- ${kem.name} cross-library ---`)
+    await testCrossLibraryKem(kem, factory)
+  }
 
-  console.log('\n--- ML-DSA-65 cross-library ---')
-  await testCrossLibraryDsa()
+  for (const [dsa, factory] of [[mlDsa65, 'createMLDSA65'], [mlDsa87, 'createMLDSA87']] as const) {
+    console.log(`\n--- ${dsa.name} cross-library ---`)
+    await testCrossLibraryDsa(dsa, factory)
+  }
 
   console.log('\n=== All tests passed ===')
 }

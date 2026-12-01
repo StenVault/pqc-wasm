@@ -1,4 +1,4 @@
-name: Kani Verification
+name: Kani
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   verify:
-    name: Formal verification (Kani)
+    name: Size and length-check proofs (Kani)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

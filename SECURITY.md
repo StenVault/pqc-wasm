@@ -29,14 +29,14 @@ We aim to acknowledge reports within **48 hours** and provide a fix or mitigatio
 ## Security Measures
 
 - **Constant-time operations**: RustCrypto's `subtle` crate, preserved through WASM compilation
-- **Memory zeroing**: `zeroize` crate with `#[derive(ZeroizeOnDrop)]` on all secret-holding structs
+- **Memory wiping**: JavaScript can read a WASM module's memory at any time, so nothing secret is left there after a call. A small global allocator zeroes every heap block before freeing it (input copies, values handed to JavaScript, the crates' keys), and each operation then overwrites the part of the stack it used. `tests/memory.ts` scans the memory after every operation for keys, seeds and shared secrets.
 - **Supply chain**: `Cargo.lock` committed, `cargo audit` runs before every CI build
 - **Trusted Publishing**: npm packages published via OIDC (no static tokens), with `--provenance` attestation
 - **Dependency monitoring**: Dependabot checks Rust crates daily for new advisories
 
 ## Known Limitations
 
-- **JS-side memory**: Secret material copied across the WASM/JS boundary (via getters) cannot be deterministically zeroized by JavaScript. The Rust-side structs are zeroized on `free()`.
+- **JS-side memory**: The keys, seeds and shared secrets returned to JavaScript are ordinary `Uint8Array`s. The caller should overwrite them (`fill(0)`) when done, and even then the garbage collector may have kept copies that no code can reach or wipe.
 - **No independent audit**: Neither RustCrypto nor this wrapper have been independently audited.
 
 ## Past Vulnerabilities

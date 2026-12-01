@@ -1,6 +1,6 @@
 # @stenvault/pqc-wasm
 
-Post-quantum cryptography WASM wrapper for StenVault — ML-KEM-768 (FIPS 203) and ML-DSA-65 (FIPS 204) compiled from RustCrypto crates to WebAssembly.
+Post-quantum cryptography WASM wrapper for StenVault — ML-KEM-768 and ML-KEM-1024 (FIPS 203), ML-DSA-65 and ML-DSA-87 (FIPS 204), compiled from RustCrypto crates to WebAssembly.
 
 ## Why
 
@@ -25,8 +25,8 @@ wasm-pack build --target nodejs  --release --out-dir pkg-nodejs
 
 ```bash
 cargo test                 # Rust unit tests (native target)
-npm test                   # interop, FIPS 203 input checks and Wycheproof vectors, against the pkg-nodejs build
-npm run test:fips203-scan  # every single-byte change of one public key, checked against noble (~2.5 min)
+npm test                   # interop, FIPS 203 input checks, Wycheproof vectors and memory wiping, against the pkg-nodejs build
+npm run test:fips203-scan  # every single-byte change of one public key per ML-KEM parameter set, checked against noble
 ```
 
 The FIPS 203 tests draw their samples from a seed that is printed in the output.
@@ -64,14 +64,37 @@ const signature = await sign(message, sigKp.secretKey)
 const valid = await verify(message, signature, sigKp.publicKey)
 ```
 
+Every parameter set is also an object with the same methods, so moving to
+another security level means passing another object. The top-level functions
+above are ML-KEM-768 and ML-DSA-65.
+
+```typescript
+import { mlKem768, mlKem1024, mlDsa65, mlDsa87, type Kem, type SignatureScheme } from '@stenvault/pqc-wasm'
+
+const kem: Kem = mlKem1024
+const kp = await kem.generateKeyPair()
+const { ciphertext, sharedSecret } = await kem.encapsulate(kp.publicKey)
+const decrypted = await kem.decapsulate(ciphertext, kp.secretKey)
+
+const dsa: SignatureScheme = mlDsa87
+const sigKp = await dsa.generateKeyPair()
+const signature = await dsa.sign(message, sigKp.secretKey)
+const valid = await dsa.verify(message, signature, sigKp.publicKey)
+```
+
+A key belongs to one parameter set: an ML-KEM-768 key passed to `mlKem1024`
+fails its length check, and the same holds for ML-DSA.
+
 ### ML-KEM input errors
 
-`encapsulate` and `decapsulate` reject (the promise throws) on malformed keys:
+`encapsulate` and `decapsulate` reject (the promise throws) on malformed keys.
+The lengths are those of the parameter set (see Key sizes); the messages below
+are ML-KEM-768's.
 
 | Function | Message | Cause |
 |----------|---------|-------|
 | `encapsulate` | `invalid encapsulation key length: expected 1184 bytes` | wrong length |
-| `encapsulate` | `encapsulation key is not canonical` | a 12-bit coefficient of `publicKey[0..1152]` is ≥ 3329 (FIPS 203 §7.2) |
+| `encapsulate` | `encapsulation key is not canonical` | a 12-bit coefficient of the public key, all but its last 32 bytes, is ≥ 3329 (FIPS 203 §7.2) |
 | `decapsulate` | `invalid decapsulation key length: expected 2400 bytes` | wrong length |
 | `decapsulate` | `invalid ciphertext length: expected 1088 bytes` | wrong length |
 | `decapsulate` | `decapsulation key hash check failed` | SHA3-256 of the public key inside `secretKey` differs from the hash stored after it (FIPS 203 §7.3) |
@@ -91,7 +114,7 @@ core.ts                             ← free() in try/finally, param order norma
     ↓
 pkg-bundler/ or pkg-nodejs/         ← wasm-bindgen generated bindings
     ↓
-src/lib.rs                          ← 7 Rust functions, zeroize on Drop
+src/lib.rs                          ← 12 exported Rust functions, memory wiped after each call
     ↓
 ml-kem + ml-dsa (RustCrypto)        ← FIPS 203/204 implementations
 ```
@@ -103,7 +126,9 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 | Algorithm | Public Key | Secret Key | Ciphertext | Signature | Shared Secret |
 |-----------|-----------|-----------|-----------|----------|--------------|
 | ML-KEM-768 | 1,184 B | 2,400 B | 1,088 B | — | 32 B |
+| ML-KEM-1024 | 1,568 B | 3,168 B | 1,568 B | — | 32 B |
 | ML-DSA-65 | 1,952 B | 32 B (seed) | — | 3,309 B | — |
+| ML-DSA-87 | 2,592 B | 32 B (seed) | — | 4,627 B | — |
 
 ## Security
 

@@ -1,7 +1,7 @@
-// Native unit tests for the ML-KEM-768 input checks (FIPS 203 §7.2, §7.3)
-// and for ML-DSA-65 hedged signing (FIPS 204). They drive the inner
-// functions behind the wasm exports, because JsError cannot be built outside
-// wasm32. Run: cargo test
+// Native unit tests for the ML-KEM input checks (FIPS 203 §7.2, §7.3) and
+// for hedged ML-DSA signing (FIPS 204), at both parameter sets of each. They
+// drive the inner functions behind the wasm exports, because JsError cannot
+// be built outside wasm32. Run: cargo test
 
 // The API exposes the expanded decapsulation key, which ml-kem 0.3 deprecates.
 #![allow(deprecated)]
@@ -10,14 +10,9 @@ use super::*;
 use core::convert::Infallible;
 use core::ops::Range;
 use ml_kem::{
-    Ciphertext, Decapsulate, DecapsulationKey768, Encapsulate, EncapsulationKey768,
-    ExpandedKeyEncoding, InvalidKey, Kem, KeyExport, MlKem768,
+    Ciphertext, Decapsulate, ExpandedKeyEncoding, InvalidKey, Key, KeyExport, TryKeyInit,
 };
 
-type EK = EncapsulationKey768;
-type DK = DecapsulationKey768;
-
-const NOT_CANONICAL: &str = "encapsulation key is not canonical";
 const Q: u16 = 3329;
 
 /// SplitMix64, so key generation and encapsulation randomness can be pinned.
@@ -61,25 +56,54 @@ impl rand_core::TryCryptoRng for TestRng {}
 
 const SEEDS: [u64; 8] = [0, 1, 2, 3, 0x5eed, 0xdead_beef, u64::MAX, 0x0123_4567_89ab_cdef];
 
-fn keypair(seed: u64) -> (Vec<u8>, Vec<u8>) {
-    let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut TestRng(seed));
+/// Runs each generic ML-KEM test once per parameter set.
+macro_rules! for_each_kem_level {
+    ($($test:ident),* $(,)?) => {
+        mod ml_kem_768 {
+            $(#[test] fn $test() { super::$test::<ml_kem::MlKem768>() })*
+        }
+        mod ml_kem_1024 {
+            $(#[test] fn $test() { super::$test::<ml_kem::MlKem1024>() })*
+        }
+    };
+}
+
+/// Runs each generic ML-DSA test once per parameter set.
+macro_rules! for_each_dsa_level {
+    ($($test:ident),* $(,)?) => {
+        mod ml_dsa_65 {
+            $(#[test] fn $test() { super::$test::<ml_dsa::MlDsa65>() })*
+        }
+        mod ml_dsa_87 {
+            $(#[test] fn $test() { super::$test::<ml_dsa::MlDsa87>() })*
+        }
+    };
+}
+
+fn keypair<K: KemLevel>(seed: u64) -> (Vec<u8>, Vec<u8>) {
+    let (dk, ek) = K::generate_keypair_from_rng(&mut TestRng(seed));
     (ek.to_bytes().to_vec(), dk.to_expanded_bytes().to_vec())
 }
 
 // The crate's own decoding, to check it accepts and rejects what the wrapper does.
-fn crate_ek(ek: &[u8]) -> Result<EK, InvalidKey> {
-    EK::new(ek.try_into().unwrap())
+fn crate_ek<K: KemLevel>(ek: &[u8]) -> Result<K::EncapsulationKey, InvalidKey> {
+    <K::EncapsulationKey as TryKeyInit>::new(ek.try_into().unwrap())
 }
 
-fn crate_dk(dk: &[u8]) -> Result<DK, InvalidKey> {
-    DK::from_expanded(dk.try_into().unwrap())
+fn crate_dk<K: KemLevel>(dk: &[u8]) -> Result<K::DecapsulationKey, InvalidKey> {
+    K::DecapsulationKey::from_expanded_bytes(dk.try_into().unwrap())
 }
 
-fn crate_ct(ct: &[u8]) -> Ciphertext<MlKem768> {
+fn crate_ct<K: KemLevel>(ct: &[u8]) -> Ciphertext<K> {
     ct.try_into().unwrap()
 }
 
-// t̂ packs 768 coefficients as 12-bit values, two per 3-byte group:
+/// Number of 12-bit coefficients in t̂: 256 per module rank, 384 bytes each.
+fn coefficients<K: KemLevel>() -> usize {
+    (K::EK_LEN - 32) / 384 * 256
+}
+
+// t̂ packs its coefficients as 12-bit values, two per 3-byte group:
 // c0 = b0 | (b1 & 0x0f) << 8, c1 = b1 >> 4 | b2 << 4.
 fn coefficient(ek: &[u8], index: usize) -> u16 {
     let b = &ek[3 * (index / 2)..][..3];
@@ -102,139 +126,147 @@ fn set_coefficient(ek: &mut [u8], index: usize, value: u16) {
     }
 }
 
-fn encapsulate(ek: &[u8]) -> Result<MlKem768EncapResult, &'static str> {
-    encapsulate_768(ek, &mut TestRng(42))
+fn encapsulate<K: KemLevel>(ek: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+    kem_encapsulate::<K>(ek, &mut TestRng(42))
+}
+
+/// Encapsulates to `ek` with pinned randomness; returns (ciphertext, secret).
+fn encapsulated<K: KemLevel>(ek: &[u8], seed: u64) -> (Vec<u8>, Vec<u8>) {
+    kem_encapsulate::<K>(ek, &mut TestRng(seed)).unwrap()
+}
+
+fn decapsulate<K: KemLevel>(dk: &[u8], ct: &[u8]) -> Result<Vec<u8>, String> {
+    kem_decapsulate::<K>(dk, ct)
+}
+
+// ── Byte lengths ───────────────────────────────────────────────────────────
+
+fn lengths_match_the_crate<K: KemLevel>() {
+    assert_eq!(size_of::<Key<K::EncapsulationKey>>(), K::EK_LEN);
+    assert_eq!(
+        size_of::<ml_kem::array::Array<u8, <K::DecapsulationKey as ExpandedKeyEncoding>::EncodedSize>>(),
+        K::DK_LEN
+    );
+    assert_eq!(size_of::<Ciphertext<K>>(), K::CT_LEN);
 }
 
 // ── Encapsulation key modulus check (FIPS 203 §7.2) ────────────────────────
 
-#[test]
-fn generated_keys_are_accepted() {
+fn generated_keys_are_accepted<K: KemLevel>() {
     for seed in SEEDS {
-        let (ek, dk) = keypair(seed);
-        let encap = encapsulate(&ek).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let (ek, dk) = keypair::<K>(seed);
+        let (ct, ss) = encapsulate::<K>(&ek).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
 
-        let dk = crate_dk(&dk).unwrap_or_else(|_| panic!("seed {seed}: crate rejected dk"));
-        let ss = dk.decapsulate(&crate_ct(&encap.ciphertext));
-        assert_eq!(ss[..], encap.shared_secret[..], "seed {seed}");
+        let dk = crate_dk::<K>(&dk).unwrap_or_else(|_| panic!("seed {seed}: crate rejected dk"));
+        assert_eq!(dk.decapsulate(&crate_ct::<K>(&ct))[..], ss[..], "seed {seed}");
     }
 }
 
-#[test]
-fn exported_key_generation_round_trips() {
-    // The export draws from the OS RNG, which the other tests replace with TestRng.
+fn os_randomness_round_trips<K: KemLevel>() {
+    // The exports draw from the OS RNG, which the other tests replace with TestRng.
     for _ in 0..4 {
-        let kp = ml_kem_768_generate();
-        assert_eq!(kp.encapsulation_key.len(), 1184);
-        assert_eq!(kp.decapsulation_key.len(), 2400);
-        let encap = encapsulate_768(&kp.encapsulation_key, &mut UnwrapErr(SysRng)).unwrap();
-        let decap = decapsulate_768(&kp.decapsulation_key, &encap.ciphertext).unwrap();
-        assert_eq!(decap.shared_secret, encap.shared_secret);
+        let (ek, dk) = kem_generate::<K>();
+        assert_eq!((ek.len(), dk.len()), (K::EK_LEN, K::DK_LEN));
+        let (ct, ss) = kem_encapsulate::<K>(&ek, &mut UnwrapErr(SysRng)).unwrap();
+        assert_eq!(kem_decapsulate::<K>(&dk, &ct), Ok(ss));
     }
 }
 
-#[test]
-fn largest_reduced_coefficient_is_accepted_everywhere() {
-    let (ek, _) = keypair(7);
-    for index in 0..768 {
+fn largest_reduced_coefficient_is_accepted_everywhere<K: KemLevel>() {
+    let (ek, _) = keypair::<K>(7);
+    for index in 0..coefficients::<K>() {
         let mut key = ek.clone();
         set_coefficient(&mut key, index, Q - 1);
-        assert!(encapsulate(&key).is_ok(), "coefficient {index} = 3328 was rejected");
-        assert!(crate_ek(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
+        assert!(encapsulate::<K>(&key).is_ok(), "coefficient {index} = 3328 was rejected");
+        assert!(crate_ek::<K>(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
     }
 }
 
-#[test]
-fn unreduced_coefficients_are_rejected_everywhere() {
-    let (ek, _) = keypair(7);
-    for index in 0..768 {
+fn unreduced_coefficients_are_rejected_everywhere<K: KemLevel>() {
+    let (ek, _) = keypair::<K>(7);
+    for index in 0..coefficients::<K>() {
         for value in [Q, 4095] {
             let mut key = ek.clone();
             set_coefficient(&mut key, index, value);
             assert_eq!(
-                encapsulate(&key).err(),
-                Some(NOT_CANONICAL),
+                encapsulate::<K>(&key).unwrap_err(),
+                EK_NOT_CANONICAL,
                 "coefficient {index} = {value} was accepted"
             );
-            assert!(crate_ek(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
+            assert!(crate_ek::<K>(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
         }
     }
 }
 
-#[test]
-fn alias_of_a_real_key_is_rejected() {
+fn alias_of_a_real_key_is_rejected<K: KemLevel>() {
     // c and c + q are the same field element: ml-kem 0.2 decoded both byte
     // strings to one key, a second encoding of it. ml-kem 0.3 rejects the
     // alias while decoding, as the wrapper does.
-    let (ek, _) = keypair(11);
-    let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
+    let (ek, _) = keypair::<K>(11);
+    let index = (0..coefficients::<K>()).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
     let mut alias = ek.clone();
     set_coefficient(&mut alias, index, coefficient(&ek, index) + Q);
     assert_ne!(alias, ek);
-    assert!(crate_ek(&alias).is_err(), "premise: the crate rejects the alias");
+    assert!(crate_ek::<K>(&alias).is_err(), "premise: the crate rejects the alias");
 
-    assert!(encapsulate(&ek).is_ok());
-    assert_eq!(encapsulate(&alias).err(), Some(NOT_CANONICAL));
+    assert!(encapsulate::<K>(&ek).is_ok());
+    assert_eq!(encapsulate::<K>(&alias).unwrap_err(), EK_NOT_CANONICAL);
 }
 
-#[test]
-fn rho_is_not_checked() {
+fn rho_is_not_checked<K: KemLevel>() {
     // FIPS 203 §7.2 checks only ek[0..384k]; the last 32 bytes are the seed rho.
-    let (ek, _) = keypair(13);
+    let (ek, _) = keypair::<K>(13);
     let mut noise = [0u8; 32];
     rand_core::Rng::fill_bytes(&mut TestRng(99), &mut noise);
     for rho in [[0x00; 32], [0xff; 32], noise] {
         let mut key = ek.clone();
-        key[1152..].copy_from_slice(&rho);
-        assert!(encapsulate(&key).is_ok(), "rho {rho:02x?} was rejected");
-        assert!(crate_ek(&key).is_ok(), "rho {rho:02x?}: crate disagrees");
+        key[K::EK_LEN - 32..].copy_from_slice(&rho);
+        assert!(encapsulate::<K>(&key).is_ok(), "rho {rho:02x?} was rejected");
+        assert!(crate_ek::<K>(&key).is_ok(), "rho {rho:02x?}: crate disagrees");
     }
 }
 
-#[test]
-fn valid_keys_encapsulate_exactly_as_the_crate_does() {
+fn valid_keys_encapsulate_exactly_as_the_crate_does<K: KemLevel>() {
+    use ml_kem::Encapsulate;
+
     for seed in SEEDS {
-        let (ek, _) = keypair(seed);
-        let ours = encapsulate_768(&ek, &mut TestRng(seed ^ 0xa5a5)).unwrap();
+        let (ek, _) = keypair::<K>(seed);
+        let (ours_ct, ours_ss) = kem_encapsulate::<K>(&ek, &mut TestRng(seed ^ 0xa5a5)).unwrap();
 
-        let key = crate_ek(&ek).unwrap();
+        let key = crate_ek::<K>(&ek).unwrap();
         let (ct, ss) = key.encapsulate_with_rng(&mut TestRng(seed ^ 0xa5a5));
-        assert_eq!(ours.ciphertext[..], ct[..], "seed {seed}");
-        assert_eq!(ours.shared_secret[..], ss[..], "seed {seed}");
+        assert_eq!(ours_ct[..], ct[..], "seed {seed}");
+        assert_eq!(ours_ss[..], ss[..], "seed {seed}");
     }
 }
 
-#[test]
-fn wrong_length_encapsulation_key_is_still_rejected() {
-    let (ek, _) = keypair(17);
-    for len in [0, 1183, 1185] {
+fn wrong_length_encapsulation_key_is_still_rejected<K: KemLevel>() {
+    let (ek, _) = keypair::<K>(17);
+    let expected = format!("invalid encapsulation key length: expected {} bytes", K::EK_LEN);
+    for len in [0, K::EK_LEN - 1, K::EK_LEN + 1] {
         let mut key = ek.clone();
         key.resize(len, 0);
-        assert_eq!(
-            encapsulate(&key).err(),
-            Some("invalid encapsulation key length: expected 1184 bytes"),
-            "length {len}"
-        );
+        assert_eq!(encapsulate::<K>(&key).unwrap_err(), expected, "length {len}");
     }
 }
 
 // ── Decapsulation key checks (FIPS 203 §7.3) ───────────────────────────────
 
-const HASH_MISMATCH: &str = "decapsulation key hash check failed";
-
-// dk = dk_PKE ‖ ek ‖ H(ek) ‖ z (FIPS 203 Algorithm 16, k = 3).
-const DK_EK: Range<usize> = 1152..2336;
-const DK_H: Range<usize> = 2336..2368;
-const DK_Z: Range<usize> = 2368..2400;
-
-fn decapsulate(dk: &[u8], ct: &[u8]) -> Result<Vec<u8>, &'static str> {
-    decapsulate_768(dk, ct).map(|r| r.shared_secret.clone())
+// dk = dk_PKE ‖ ek ‖ H(ek) ‖ z (FIPS 203 Algorithm 16).
+fn dk_pke<K: KemLevel>() -> Range<usize> {
+    0..K::EK_LEN - 32
 }
 
-/// Encapsulates to `ek` with pinned randomness; returns (ciphertext, secret).
-fn encapsulated(ek: &[u8], seed: u64) -> (Vec<u8>, Vec<u8>) {
-    let r = encapsulate_768(ek, &mut TestRng(seed)).unwrap();
-    (r.ciphertext.clone(), r.shared_secret.clone())
+fn dk_ek<K: KemLevel>() -> Range<usize> {
+    K::EK_LEN - 32..2 * K::EK_LEN - 32
+}
+
+fn dk_h<K: KemLevel>() -> Range<usize> {
+    2 * K::EK_LEN - 32..2 * K::EK_LEN
+}
+
+fn dk_z<K: KemLevel>() -> Range<usize> {
+    2 * K::EK_LEN..K::DK_LEN
 }
 
 fn sha3_256(bytes: &[u8]) -> Vec<u8> {
@@ -253,171 +285,190 @@ fn implicit_rejection(z: &[u8], ct: &[u8]) -> Vec<u8> {
     out
 }
 
-#[test]
-fn dk_layout_matches_fips_203() {
+fn dk_layout_matches_fips_203<K: KemLevel>() {
     for seed in SEEDS {
-        let (ek, dk) = keypair(seed);
-        assert_eq!(dk.len(), 2400);
-        assert_eq!(dk[DK_EK], ek[..], "seed {seed}: ek copy");
-        assert_eq!(dk[DK_H], sha3_256(&ek)[..], "seed {seed}: H(ek)");
+        let (ek, dk) = keypair::<K>(seed);
+        assert_eq!(dk.len(), K::DK_LEN);
+        assert_eq!(dk_z::<K>().len(), 32);
+        assert_eq!(dk[dk_ek::<K>()], ek[..], "seed {seed}: ek copy");
+        assert_eq!(dk[dk_h::<K>()], sha3_256(&ek)[..], "seed {seed}: H(ek)");
     }
 }
 
-#[test]
-fn valid_keys_decapsulate_as_before() {
+fn valid_keys_decapsulate_as_before<K: KemLevel>() {
     for seed in SEEDS {
-        let (ek, dk) = keypair(seed);
-        let (ct, ss) = encapsulated(&ek, seed);
-        assert_eq!(decapsulate(&dk, &ct), Ok(ss.clone()), "seed {seed}");
+        let (ek, dk) = keypair::<K>(seed);
+        let (ct, ss) = encapsulated::<K>(&ek, seed);
+        assert_eq!(decapsulate::<K>(&dk, &ct), Ok(ss.clone()), "seed {seed}");
 
-        let raw_ss = crate_dk(&dk).unwrap().decapsulate(&crate_ct(&ct));
+        let raw_ss = crate_dk::<K>(&dk).unwrap().decapsulate(&crate_ct::<K>(&ct));
         assert_eq!(raw_ss[..], ss[..], "seed {seed}: crate");
     }
 }
 
-#[test]
-fn changed_embedded_ek_is_rejected() {
+fn changed_embedded_ek_is_rejected<K: KemLevel>() {
     // Some of these flips also make the ek non-canonical; the hash check runs
     // first, so the error is the hash one, as before that check existed.
-    let (ek, dk) = keypair(19);
-    let (ct, _) = encapsulated(&ek, 19);
-    for position in DK_EK {
+    let (ek, dk) = keypair::<K>(19);
+    let (ct, _) = encapsulated::<K>(&ek, 19);
+    for position in dk_ek::<K>() {
         let mut key = dk.clone();
         key[position] ^= 1 << (position % 8);
-        assert_eq!(decapsulate(&key, &ct), Err(HASH_MISMATCH), "position {position}");
-        assert!(crate_dk(&key).is_err(), "position {position}: crate disagrees");
+        assert_eq!(decapsulate::<K>(&key, &ct).unwrap_err(), DK_HASH_MISMATCH, "position {position}");
+        assert!(crate_dk::<K>(&key).is_err(), "position {position}: crate disagrees");
     }
 }
 
-#[test]
-fn changed_stored_hash_is_rejected() {
+fn changed_stored_hash_is_rejected<K: KemLevel>() {
     // Every bit of H(ek), so a check that compares only part of it fails here.
-    let (ek, dk) = keypair(23);
-    let (ct, _) = encapsulated(&ek, 23);
-    for position in DK_H {
+    let (ek, dk) = keypair::<K>(23);
+    let (ct, _) = encapsulated::<K>(&ek, 23);
+    for position in dk_h::<K>() {
         for bit in 0..8 {
             let mut key = dk.clone();
             key[position] ^= 1 << bit;
-            assert_eq!(decapsulate(&key, &ct), Err(HASH_MISMATCH), "position {position} bit {bit}");
-            assert!(crate_dk(&key).is_err(), "position {position} bit {bit}: crate disagrees");
+            assert_eq!(
+                decapsulate::<K>(&key, &ct).unwrap_err(),
+                DK_HASH_MISMATCH,
+                "position {position} bit {bit}"
+            );
+            assert!(crate_dk::<K>(&key).is_err(), "position {position} bit {bit}: crate disagrees");
         }
     }
 }
 
-#[test]
-fn changed_z_is_not_detected() {
+fn changed_z_is_not_detected<K: KemLevel>() {
     // §7.3 has no check for z. It only feeds implicit rejection, so a valid
     // ciphertext still yields the sender's secret.
-    let (ek, dk) = keypair(29);
-    let (ct, ss) = encapsulated(&ek, 29);
-    for position in DK_Z {
+    let (ek, dk) = keypair::<K>(29);
+    let (ct, ss) = encapsulated::<K>(&ek, 29);
+    for position in dk_z::<K>() {
         let mut key = dk.clone();
         key[position] ^= 0x01;
-        assert_eq!(decapsulate(&key, &ct), Ok(ss.clone()), "position {position}");
-        assert!(crate_dk(&key).is_ok(), "position {position}: crate disagrees");
+        assert_eq!(decapsulate::<K>(&key, &ct), Ok(ss.clone()), "position {position}");
+        assert!(crate_dk::<K>(&key).is_ok(), "position {position}: crate disagrees");
     }
 }
 
-#[test]
-fn changed_dk_pke_is_not_detected() {
+fn changed_dk_pke_is_not_detected<K: KemLevel>() {
     // §7.3 has no check for dk_PKE either. A changed secret vector decrypts
     // to another message, the re-encryption no longer matches, and ML-KEM
     // returns its implicit-rejection key instead of an error.
-    let (ek, dk) = keypair(31);
-    let (ct, ss) = encapsulated(&ek, 31);
-    for position in [0, 1, 383, 384, 767, 768, 1151] {
+    let (ek, dk) = keypair::<K>(31);
+    let (ct, ss) = encapsulated::<K>(&ek, 31);
+    let end = dk_pke::<K>().end;
+    for position in [0, 1, 383, 384, end / 2, end - 1] {
         let mut key = dk.clone();
         key[position] ^= 0x01;
-        let got = decapsulate(&key, &ct);
-        assert_eq!(got, Ok(implicit_rejection(&key[DK_Z], &ct)), "position {position}");
+        let got = decapsulate::<K>(&key, &ct);
+        assert_eq!(got, Ok(implicit_rejection(&key[dk_z::<K>()], &ct)), "position {position}");
         assert_ne!(got, Ok(ss.clone()), "position {position}");
-        assert!(crate_dk(&key).is_ok(), "position {position}: crate disagrees");
+        assert!(crate_dk::<K>(&key).is_ok(), "position {position}: crate disagrees");
     }
 }
 
-#[test]
-fn corrupted_ciphertext_still_yields_implicit_rejection() {
+fn corrupted_ciphertext_still_yields_implicit_rejection<K: KemLevel>() {
     // A bad ciphertext is not an input-check failure: decapsulation must
     // still return J(z ‖ c), never an error and never the sender's secret.
-    let (ek, dk) = keypair(37);
-    let (ct, ss) = encapsulated(&ek, 37);
+    let (ek, dk) = keypair::<K>(37);
+    let (ct, ss) = encapsulated::<K>(&ek, 37);
     let mut rng = TestRng(41);
     for _ in 0..64 {
         let position = rand_core::Rng::next_u32(&mut rng) as usize % ct.len();
         let mask = 1 + (rand_core::Rng::next_u32(&mut rng) % 255) as u8;
         let mut bad = ct.clone();
         bad[position] ^= mask;
-        let got = decapsulate(&dk, &bad);
-        assert_eq!(got, Ok(implicit_rejection(&dk[DK_Z], &bad)), "position {position} mask {mask:#04x}");
+        let got = decapsulate::<K>(&dk, &bad);
+        assert_eq!(
+            got,
+            Ok(implicit_rejection(&dk[dk_z::<K>()], &bad)),
+            "position {position} mask {mask:#04x}"
+        );
         assert_ne!(got, Ok(ss.clone()), "position {position} mask {mask:#04x}");
     }
 }
 
-const EMBEDDED_NOT_CANONICAL: &str = "decapsulation key embeds a non-canonical encapsulation key";
-
 /// `dk` with one coefficient of its embedded ek set to `value`, and H(ek)
 /// recomputed so the hash check passes.
-fn with_embedded_coefficient(dk: &[u8], index: usize, value: u16) -> Vec<u8> {
+fn with_embedded_coefficient<K: KemLevel>(dk: &[u8], index: usize, value: u16) -> Vec<u8> {
     let mut key = dk.to_vec();
-    set_coefficient(&mut key[DK_EK], index, value);
-    let h = sha3_256(&key[DK_EK]);
-    key[DK_H].copy_from_slice(&h);
+    set_coefficient(&mut key[dk_ek::<K>()], index, value);
+    let h = sha3_256(&key[dk_ek::<K>()]);
+    key[dk_h::<K>()].copy_from_slice(&h);
     key
 }
 
-#[test]
-fn aliased_embedded_ek_with_matching_hash_is_rejected() {
+fn aliased_embedded_ek_with_matching_hash_is_rejected<K: KemLevel>() {
     // FIPS 203 §7.3 and noble check only the hash, which this key passes.
     // KeyGen never produces it and ml-kem 0.3 refuses to load it. Before 0.4.0
-    // it decapsulated to the implicit-rejection key, never the sender's secret.
-    let (ek, dk) = keypair(47);
-    let (ct, _) = encapsulated(&ek, 47);
-    let index = (0..768).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
-    let alias = with_embedded_coefficient(&dk, index, coefficient(&ek, index) + Q);
-    assert!(crate_dk(&alias).is_err(), "premise: the crate rejects it");
+    // an ML-KEM-768 key like it decapsulated to the implicit-rejection key,
+    // never the sender's secret.
+    let (ek, dk) = keypair::<K>(47);
+    let (ct, _) = encapsulated::<K>(&ek, 47);
+    let index = (0..coefficients::<K>()).find(|&i| coefficient(&ek, i) + Q < 4096).unwrap();
+    let alias = with_embedded_coefficient::<K>(&dk, index, coefficient(&ek, index) + Q);
+    assert!(crate_dk::<K>(&alias).is_err(), "premise: the crate rejects it");
 
-    assert_eq!(decapsulate(&alias, &ct), Err(EMBEDDED_NOT_CANONICAL));
+    assert_eq!(decapsulate::<K>(&alias, &ct).unwrap_err(), DK_EK_NOT_CANONICAL);
 }
 
-#[test]
-fn unreduced_embedded_coefficients_are_rejected_everywhere() {
-    let (ek, dk) = keypair(53);
-    let (ct, _) = encapsulated(&ek, 53);
-    for index in 0..768 {
+fn unreduced_embedded_coefficients_are_rejected_everywhere<K: KemLevel>() {
+    let (ek, dk) = keypair::<K>(53);
+    let (ct, _) = encapsulated::<K>(&ek, 53);
+    for index in 0..coefficients::<K>() {
         for value in [Q, 4095] {
-            let key = with_embedded_coefficient(&dk, index, value);
-            assert_eq!(decapsulate(&key, &ct), Err(EMBEDDED_NOT_CANONICAL), "coefficient {index} = {value}");
-            assert!(crate_dk(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
+            let key = with_embedded_coefficient::<K>(&dk, index, value);
+            assert_eq!(
+                decapsulate::<K>(&key, &ct).unwrap_err(),
+                DK_EK_NOT_CANONICAL,
+                "coefficient {index} = {value}"
+            );
+            assert!(crate_dk::<K>(&key).is_err(), "coefficient {index} = {value}: crate disagrees");
         }
-        let key = with_embedded_coefficient(&dk, index, Q - 1);
-        assert!(decapsulate(&key, &ct).is_ok(), "coefficient {index} = 3328 was rejected");
-        assert!(crate_dk(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
+        let key = with_embedded_coefficient::<K>(&dk, index, Q - 1);
+        assert!(decapsulate::<K>(&key, &ct).is_ok(), "coefficient {index} = 3328 was rejected");
+        assert!(crate_dk::<K>(&key).is_ok(), "coefficient {index} = 3328: crate disagrees");
     }
 }
 
-#[test]
-fn wrong_length_decapsulation_inputs_are_still_rejected() {
-    let (ek, dk) = keypair(43);
-    let (ct, _) = encapsulated(&ek, 43);
-    for len in [0, 2399, 2401] {
+fn wrong_length_decapsulation_inputs_are_still_rejected<K: KemLevel>() {
+    let (ek, dk) = keypair::<K>(43);
+    let (ct, _) = encapsulated::<K>(&ek, 43);
+    let expected = format!("invalid decapsulation key length: expected {} bytes", K::DK_LEN);
+    for len in [0, K::DK_LEN - 1, K::DK_LEN + 1] {
         let mut key = dk.clone();
         key.resize(len, 0);
-        assert_eq!(
-            decapsulate(&key, &ct),
-            Err("invalid decapsulation key length: expected 2400 bytes"),
-            "dk length {len}"
-        );
+        assert_eq!(decapsulate::<K>(&key, &ct).unwrap_err(), expected, "dk length {len}");
     }
-    for len in [0, 1087, 1089] {
+    let expected = format!("invalid ciphertext length: expected {} bytes", K::CT_LEN);
+    for len in [0, K::CT_LEN - 1, K::CT_LEN + 1] {
         let mut bad = ct.clone();
         bad.resize(len, 0);
-        assert_eq!(
-            decapsulate(&dk, &bad),
-            Err("invalid ciphertext length: expected 1088 bytes"),
-            "ciphertext length {len}"
-        );
+        assert_eq!(decapsulate::<K>(&dk, &bad).unwrap_err(), expected, "ciphertext length {len}");
     }
 }
+
+for_each_kem_level!(
+    lengths_match_the_crate,
+    generated_keys_are_accepted,
+    os_randomness_round_trips,
+    largest_reduced_coefficient_is_accepted_everywhere,
+    unreduced_coefficients_are_rejected_everywhere,
+    alias_of_a_real_key_is_rejected,
+    rho_is_not_checked,
+    valid_keys_encapsulate_exactly_as_the_crate_does,
+    wrong_length_encapsulation_key_is_still_rejected,
+    dk_layout_matches_fips_203,
+    valid_keys_decapsulate_as_before,
+    changed_embedded_ek_is_rejected,
+    changed_stored_hash_is_rejected,
+    changed_z_is_not_detected,
+    changed_dk_pke_is_not_detected,
+    corrupted_ciphertext_still_yields_implicit_rejection,
+    aliased_embedded_ek_with_matching_hash_is_rejected,
+    unreduced_embedded_coefficients_are_rejected_everywhere,
+    wrong_length_decapsulation_inputs_are_still_rejected,
+);
 
 // ── Outputs for pinned randomness ──────────────────────────────────────────
 
@@ -438,9 +489,11 @@ const PINNED: [&str; 8] = [
 
 #[test]
 fn pinned_randomness_gives_the_same_outputs() {
+    use ml_kem::MlKem768;
+
     for (seed, expected) in SEEDS.into_iter().zip(PINNED) {
-        let (ek, dk) = keypair(seed);
-        let (ct, ss) = encapsulated(&ek, seed);
+        let (ek, dk) = keypair::<MlKem768>(seed);
+        let (ct, ss) = encapsulated::<MlKem768>(&ek, seed);
         let digest: String = sha3_256(&[ek, dk, ct, ss].concat())
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -449,10 +502,10 @@ fn pinned_randomness_gives_the_same_outputs() {
     }
 }
 
-// ── ML-DSA-65 hedged signing (FIPS 204) ────────────────────────────────────
+// ── Hedged ML-DSA signing (FIPS 204) ───────────────────────────────────────
 
 use ml_dsa::signature::{Keypair, Signer, Verifier};
-use ml_dsa::{B32, MlDsa65, Signature, SigningKey};
+use ml_dsa::{B32, EncodedSignature, EncodedVerifyingKey, Signature, SigningKey};
 
 /// Every byte zero: hedged signing with rnd = 0 is FIPS 204's deterministic variant.
 struct ZeroRng;
@@ -516,61 +569,96 @@ fn signing_seed(seed: u64) -> [u8; 32] {
     out
 }
 
-fn verifies(seed: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
-    let sk = SigningKey::<MlDsa65>::from_seed(&B32::from(*seed));
-    let signature = Signature::<MlDsa65>::try_from(signature).unwrap();
+fn verifies<P: DsaLevel>(seed: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
+    let sk = SigningKey::<P>::from_seed(&B32::from(*seed));
+    let signature = Signature::<P>::try_from(signature).unwrap();
     sk.verifying_key().verify(message, &signature).is_ok()
 }
 
-#[test]
-fn zero_randomness_gives_the_deterministic_signature_of_0_3() {
-    // try_sign is the crate's deterministic Signer, which 0.3.x called.
+fn dsa_lengths_match_the_crate<P: DsaLevel>() {
+    assert_eq!(size_of::<EncodedVerifyingKey<P>>(), P::VK_LEN);
+    assert_eq!(size_of::<EncodedSignature<P>>(), P::SIG_LEN);
+}
+
+fn zero_randomness_gives_the_deterministic_signature<P: DsaLevel>() {
+    // try_sign is the crate's deterministic Signer, which 0.3.x called for
+    // ML-DSA-65.
     for seed in SEEDS {
         let sk_bytes = signing_seed(seed);
-        let sk = SigningKey::<MlDsa65>::from_seed(&B32::from(sk_bytes));
+        let sk = SigningKey::<P>::from_seed(&B32::from(sk_bytes));
         for message in MESSAGES {
-            let before = sk.try_sign(message).unwrap().encode().to_vec();
-            let now = sign_65(&sk_bytes, message, &mut ZeroRng);
-            assert_eq!(now, Ok(before), "seed {seed}, {}-byte message", message.len());
+            let deterministic = sk.try_sign(message).unwrap().encode().to_vec();
+            let hedged = dsa_sign::<P>(&sk_bytes, message, &mut ZeroRng);
+            assert_eq!(hedged, Ok(deterministic), "seed {seed}, {}-byte message", message.len());
         }
     }
 }
 
-#[test]
-fn signatures_are_hedged() {
+fn signatures_are_hedged<P: DsaLevel>() {
     let sk_bytes = signing_seed(61);
     for message in MESSAGES {
-        let deterministic = sign_65(&sk_bytes, message, &mut ZeroRng).unwrap();
-        let pinned_a = sign_65(&sk_bytes, message, &mut TestRng(1)).unwrap();
-        let pinned_b = sign_65(&sk_bytes, message, &mut TestRng(2)).unwrap();
-        let os_a = sign_65(&sk_bytes, message, &mut SysRng).unwrap();
-        let os_b = sign_65(&sk_bytes, message, &mut SysRng).unwrap();
+        let deterministic = dsa_sign::<P>(&sk_bytes, message, &mut ZeroRng).unwrap();
+        let pinned_a = dsa_sign::<P>(&sk_bytes, message, &mut TestRng(1)).unwrap();
+        let pinned_b = dsa_sign::<P>(&sk_bytes, message, &mut TestRng(2)).unwrap();
+        let os_a = dsa_sign::<P>(&sk_bytes, message, &mut SysRng).unwrap();
+        let os_b = dsa_sign::<P>(&sk_bytes, message, &mut SysRng).unwrap();
 
         let all = [&deterministic, &pinned_a, &pinned_b, &os_a, &os_b];
         for (i, a) in all.iter().enumerate() {
-            assert_eq!(a.len(), 3309);
-            assert!(verifies(&sk_bytes, message, a), "signature {i} does not verify");
+            assert_eq!(a.len(), P::SIG_LEN);
+            assert!(verifies::<P>(&sk_bytes, message, a), "signature {i} does not verify");
             for (j, b) in all.iter().enumerate().skip(i + 1) {
                 assert_ne!(a, b, "signatures {i} and {j} are equal");
             }
         }
-        assert_eq!(sign_65(&sk_bytes, message, &mut TestRng(1)).unwrap(), pinned_a);
+        assert_eq!(dsa_sign::<P>(&sk_bytes, message, &mut TestRng(1)).unwrap(), pinned_a);
     }
 }
 
-#[test]
-fn failed_randomness_is_an_error_not_a_panic() {
-    let got = sign_65(&signing_seed(67), b"m", &mut BrokenRng);
+fn generated_keys_sign_and_verify<P: DsaLevel>() {
+    for _ in 0..4 {
+        let (vk, sk) = dsa_generate::<P>();
+        assert_eq!((vk.len(), sk.len()), (P::VK_LEN, 32));
+        let signature = dsa_sign::<P>(&sk, b"m", &mut SysRng).unwrap();
+        assert_eq!(dsa_verify::<P>(&vk, b"m", &signature), Ok(true));
+        assert_eq!(dsa_verify::<P>(&vk, b"n", &signature), Ok(false));
+    }
+}
+
+fn failed_randomness_is_an_error_not_a_panic<P: DsaLevel>() {
+    let got = dsa_sign::<P>(&signing_seed(67), b"m", &mut BrokenRng);
     assert!(matches!(&got, Err(e) if e.starts_with("signing failed")), "{got:?}");
 }
 
-#[test]
-fn wrong_length_signing_key_is_still_rejected() {
+fn wrong_lengths_are_still_rejected<P: DsaLevel>() {
     for len in [0, 31, 33] {
         assert_eq!(
-            sign_65(&vec![7; len], b"m", &mut SysRng),
-            Err("invalid signing key length: expected 32 bytes".to_string()),
-            "length {len}"
+            dsa_sign::<P>(&vec![7; len], b"m", &mut SysRng).unwrap_err(),
+            "invalid signing key length: expected 32 bytes",
+            "seed length {len}"
         );
     }
+    let (vk, sk) = dsa_generate::<P>();
+    let signature = dsa_sign::<P>(&sk, b"m", &mut SysRng).unwrap();
+    let expected = format!("invalid verifying key length: expected {} bytes", P::VK_LEN);
+    for len in [0, P::VK_LEN - 1, P::VK_LEN + 1] {
+        let mut key = vk.clone();
+        key.resize(len, 0);
+        assert_eq!(dsa_verify::<P>(&key, b"m", &signature).unwrap_err(), expected, "vk length {len}");
+    }
+    let expected = format!("invalid signature length: expected {} bytes", P::SIG_LEN);
+    for len in [0, P::SIG_LEN - 1, P::SIG_LEN + 1] {
+        let mut bad = signature.clone();
+        bad.resize(len, 0);
+        assert_eq!(dsa_verify::<P>(&vk, b"m", &bad).unwrap_err(), expected, "signature length {len}");
+    }
 }
+
+for_each_dsa_level!(
+    dsa_lengths_match_the_crate,
+    zero_randomness_gives_the_deterministic_signature,
+    signatures_are_hedged,
+    generated_keys_sign_and_verify,
+    failed_randomness_is_an_error_not_a_panic,
+    wrong_lengths_are_still_rejected,
+);

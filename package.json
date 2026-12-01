@@ -40,7 +40,8 @@
     "build:ts": "tsc",
     "build": "npm run build:wasm && npm run build:ts",
     "test": "npx tsx tests/interop.ts && npx tsx tests/fips203.ts && npx tsx tests/wycheproof.ts && npx tsx tests/memory.ts",
-    "test:fips203-scan": "npx tsx tests/fips203.ts --full-scan"
+    "test:fips203-scan": "npx tsx tests/fips203.ts --full-scan",
+    "test:timing": "npx tsx tests/timing.ts"
   },
   "devDependencies": {
     "@noble/post-quantum": "^0.6.1",

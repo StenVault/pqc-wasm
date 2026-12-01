@@ -1,6 +1,7 @@
-// Native unit tests for the ML-KEM-768 input checks (FIPS 203 §7.2, §7.3).
-// They drive the inner functions behind the wasm exports, because JsError
-// cannot be built outside wasm32. Run: cargo test
+// Native unit tests for the ML-KEM-768 input checks (FIPS 203 §7.2, §7.3)
+// and for ML-DSA-65 hedged signing (FIPS 204). They drive the inner
+// functions behind the wasm exports, because JsError cannot be built outside
+// wasm32. Run: cargo test
 
 // The API exposes the expanded decapsulation key, which ml-kem 0.3 deprecates.
 #![allow(deprecated)]
@@ -445,5 +446,131 @@ fn pinned_randomness_gives_the_same_outputs() {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(digest, expected, "seed {seed}");
+    }
+}
+
+// ── ML-DSA-65 hedged signing (FIPS 204) ────────────────────────────────────
+
+use ml_dsa::signature::{Keypair, Signer, Verifier};
+use ml_dsa::{B32, MlDsa65, Signature, SigningKey};
+
+/// Every byte zero: hedged signing with rnd = 0 is FIPS 204's deterministic variant.
+struct ZeroRng;
+
+impl rand_core::TryRng for ZeroRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(0)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(0)
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
+        dest.fill(0);
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for ZeroRng {}
+
+/// Fails every request, as getrandom does on a platform without randomness.
+struct BrokenRng;
+
+#[derive(Debug)]
+struct NoRandomness;
+
+impl core::fmt::Display for NoRandomness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("no randomness")
+    }
+}
+
+impl core::error::Error for NoRandomness {}
+
+impl rand_core::TryRng for BrokenRng {
+    type Error = NoRandomness;
+
+    fn try_next_u32(&mut self) -> Result<u32, NoRandomness> {
+        Err(NoRandomness)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, NoRandomness> {
+        Err(NoRandomness)
+    }
+
+    fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), NoRandomness> {
+        Err(NoRandomness)
+    }
+}
+
+impl rand_core::TryCryptoRng for BrokenRng {}
+
+const MESSAGES: [&[u8]; 4] = [b"", b"m", b"a message of a few dozen bytes, signed", &[0xa5; 1024]];
+
+fn signing_seed(seed: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    rand_core::Rng::fill_bytes(&mut TestRng(seed), &mut out);
+    out
+}
+
+fn verifies(seed: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
+    let sk = SigningKey::<MlDsa65>::from_seed(&B32::from(*seed));
+    let signature = Signature::<MlDsa65>::try_from(signature).unwrap();
+    sk.verifying_key().verify(message, &signature).is_ok()
+}
+
+#[test]
+fn zero_randomness_gives_the_deterministic_signature_of_0_3() {
+    // try_sign is the crate's deterministic Signer, which 0.3.x called.
+    for seed in SEEDS {
+        let sk_bytes = signing_seed(seed);
+        let sk = SigningKey::<MlDsa65>::from_seed(&B32::from(sk_bytes));
+        for message in MESSAGES {
+            let before = sk.try_sign(message).unwrap().encode().to_vec();
+            let now = sign_65(&sk_bytes, message, &mut ZeroRng);
+            assert_eq!(now, Ok(before), "seed {seed}, {}-byte message", message.len());
+        }
+    }
+}
+
+#[test]
+fn signatures_are_hedged() {
+    let sk_bytes = signing_seed(61);
+    for message in MESSAGES {
+        let deterministic = sign_65(&sk_bytes, message, &mut ZeroRng).unwrap();
+        let pinned_a = sign_65(&sk_bytes, message, &mut TestRng(1)).unwrap();
+        let pinned_b = sign_65(&sk_bytes, message, &mut TestRng(2)).unwrap();
+        let os_a = sign_65(&sk_bytes, message, &mut SysRng).unwrap();
+        let os_b = sign_65(&sk_bytes, message, &mut SysRng).unwrap();
+
+        let all = [&deterministic, &pinned_a, &pinned_b, &os_a, &os_b];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.len(), 3309);
+            assert!(verifies(&sk_bytes, message, a), "signature {i} does not verify");
+            for (j, b) in all.iter().enumerate().skip(i + 1) {
+                assert_ne!(a, b, "signatures {i} and {j} are equal");
+            }
+        }
+        assert_eq!(sign_65(&sk_bytes, message, &mut TestRng(1)).unwrap(), pinned_a);
+    }
+}
+
+#[test]
+fn failed_randomness_is_an_error_not_a_panic() {
+    let got = sign_65(&signing_seed(67), b"m", &mut BrokenRng);
+    assert!(matches!(&got, Err(e) if e.starts_with("signing failed")), "{got:?}");
+}
+
+#[test]
+fn wrong_length_signing_key_is_still_rejected() {
+    for len in [0, 31, 33] {
+        assert_eq!(
+            sign_65(&vec![7; len], b"m", &mut SysRng),
+            Err("invalid signing key length: expected 32 bytes".to_string()),
+            "length {len}"
+        );
     }
 }

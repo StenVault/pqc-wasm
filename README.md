@@ -115,8 +115,9 @@ The consumer never calls `free()`, never calls `init()`, and never imports from 
 - **CVE-2026-24850**: Signature malleability via duplicate hint indices in `ml-dsa`, patched in `>= 0.1.0-rc.4`.
 - **GHSA-h37v-hp6w-2pp8**: Off-by-two in `ml-dsa` `use_hint` when `r0 = 0` (FIPS 204 Alg. 40 deviation), patched in `>= 0.1.0-rc.5`.
 - **RUSTSEC-2026-0385**: Non-constant-time mask generation and `u128` comparisons in `ctutils`, which `ml-dsa` uses for constant-time selection, patched in `ctutils >= 0.4.4` (this package: 0.3.1).
-- Cargo.toml requires `ml-dsa >= 0.1.2`, the first release that pulls a patched `ctutils`. Signing uses ML-DSA's deterministic variant.
+- Cargo.toml requires `ml-dsa >= 0.1.2`, the first release that pulls a patched `ctutils`.
 - Cargo.toml requires `ml-kem >= 0.3.4`, which removed a secret-indexed table lookup from noise sampling and made the conditional subtraction mod q constant-time.
+- **Hedged signing**: `sign` uses FIPS 204's default, hedged variant: each signature mixes in 32 fresh bytes from `crypto.getRandomValues`, so two signatures of the same message differ. That keeps a fault or a side channel from being lined up across repeated signings. With those bytes pinned to zero it gives the deterministic variant, which the tests use to compare against known-answer vectors. If no randomness is available, `sign` throws instead of signing.
 - **Supply chain**: `Cargo.lock` committed, CI runs `cargo audit` before every build.
 
 ## License

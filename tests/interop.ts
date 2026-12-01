@@ -16,6 +16,7 @@ import {
   sign,
   verify,
 } from '../src/index.node.js'
+import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -67,6 +68,15 @@ async function testDsaSelfRoundtrip(): Promise<void> {
   const tampered = new TextEncoder().encode('StenVault interop test message!')
   const invalid = await verify(tampered, signature, kp.publicKey)
   assert(!invalid, 'DSA self-roundtrip: tampered message rejects')
+
+  // Hedged signing, FIPS 204's default: every signature draws fresh randomness.
+  const again = await sign(message, kp.secretKey)
+  assert(!arraysEqual(signature, again), 'DSA hedged: two signatures of the same message differ')
+  assert(await verify(message, again, kp.publicKey), 'DSA hedged: the second signature verifies too')
+  assert(
+    ml_dsa65.verify(signature, message, kp.publicKey) && ml_dsa65.verify(again, message, kp.publicKey),
+    'DSA hedged: @noble/post-quantum verifies both signatures',
+  )
 }
 
 // ── Input validation tests ─────────────────────────────────────────────────

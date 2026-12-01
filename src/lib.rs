@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use getrandom::SysRng;
-use rand_core::{CryptoRng, UnwrapErr};
+use rand_core::{CryptoRng, TryCryptoRng, UnwrapErr};
 use wasm_bindgen::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -252,21 +252,35 @@ pub fn ml_dsa_65_generate() -> MlDsa65KeyPair {
 /// Sign `message` with a 32-byte ML-DSA-65 seed, returning a 3309-byte signature.
 #[wasm_bindgen]
 pub fn ml_dsa_65_sign(sk_bytes: &[u8], message: &[u8]) -> Result<Vec<u8>, JsError> {
+    sign_65(sk_bytes, message, &mut SysRng).map_err(|e| JsError::new(&e))
+}
+
+// Split from the export so native tests can pin the randomness and read the
+// error. Hedged signing, FIPS 204's default: 32 fresh random bytes go into
+// every signature, so a fault or a side channel cannot be lined up across two
+// signings of the same message. With all-zero bytes it is the deterministic
+// variant this package used before 0.4.0. A getrandom failure is an error.
+fn sign_65(
+    sk_bytes: &[u8],
+    message: &[u8],
+    rng: &mut impl TryCryptoRng,
+) -> Result<Vec<u8>, String> {
     use ml_dsa::{B32, MlDsa65, SigningKey};
-    use ml_dsa::signature::Signer;
 
     if sk_bytes.len() != 32 {
-        return Err(JsError::new("invalid signing key length: expected 32 bytes"));
+        return Err("invalid signing key length: expected 32 bytes".into());
     }
 
     let seed_arr: [u8; 32] = sk_bytes
         .try_into()
-        .map_err(|_| JsError::new("invalid signing key seed encoding"))?;
+        .map_err(|_| "invalid signing key seed encoding")?;
     let seed = B32::from(seed_arr);
 
     let sk = SigningKey::<MlDsa65>::from_seed(&seed);
-    let sig = sk.try_sign(message)
-        .map_err(|e| JsError::new(&format!("signing failed: {}", e)))?;
+    let sig = sk
+        .expanded_key()
+        .sign_randomized(message, &[], rng)
+        .map_err(|e| format!("signing failed: {}", e))?;
 
     Ok(sig.encode()[..].to_vec())
 }

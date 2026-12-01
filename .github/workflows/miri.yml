@@ -1,0 +1,47 @@
+name: Miri
+
+# The global allocator in src/lib.rs is the crate's only unsafe code. Miri
+# checks it for undefined behaviour whenever it, its tests or the
+# dependencies change.
+on:
+  push:
+    paths:
+      - src/lib.rs
+      - src/tests.rs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/miri.yml
+  pull_request:
+    paths:
+      - src/lib.rs
+      - src/tests.rs
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/miri.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  allocator:
+    name: Allocator under Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Miri ships with nightly only. Pinned so a new nightly cannot change
+      # the result without a deliberate bump.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly-2026-11-30
+          components: miri, rust-src
+
+      # On a Linux target Miri runs malloc itself. On Windows it would
+      # interpret std's System allocator, which fails Stacked Borrows under
+      # any wrapping allocator (see the comment in src/tests.rs).
+      - name: Allocator tests
+        run: cargo miri test --target x86_64-unknown-linux-gnu allocator

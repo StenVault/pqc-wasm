@@ -677,7 +677,9 @@ mod allocator {
     use core::alloc::{GlobalAlloc, Layout};
 
     const ALIGNS: [usize; 5] = [1, 8, 16, 64, 4096];
-    const SIZES: [usize; 6] = [1, 7, 64, 1000, 4096, 20_000];
+    // Miri interprets every byte the allocator wipes, so it gets smaller blocks.
+    const SIZES: &[usize] = if cfg!(miri) { &[1, 7, 64, 1000] } else { &[1, 7, 64, 1000, 4096, 20_000] };
+    const PUSHES: usize = if cfg!(miri) { 2_000 } else { 20_000 };
 
     fn pattern(len: usize, seed: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 31 + seed) as u8).collect()
@@ -686,8 +688,8 @@ mod allocator {
     #[test]
     fn allocator_realloc_keeps_data_and_alignment() {
         for align in ALIGNS {
-            for from in SIZES {
-                for to in SIZES {
+            for &from in SIZES {
+                for &to in SIZES {
                     let data = pattern(from, align + to);
                     let old = Layout::from_size_align(from, align).unwrap();
                     let new = Layout::from_size_align(to, align).unwrap();
@@ -718,7 +720,7 @@ mod allocator {
     #[test]
     fn allocator_alloc_zeroed_is_zero() {
         for align in ALIGNS {
-            for size in SIZES {
+            for &size in SIZES {
                 let layout = Layout::from_size_align(size, align).unwrap();
                 // SAFETY: the block is read within its layout, then freed once.
                 unsafe {
@@ -736,7 +738,7 @@ mod allocator {
         // These go through the global allocator: growth reallocates, and
         // shrink_to_fit and drop free.
         let mut bytes = Vec::new();
-        for i in 0..20_000usize {
+        for i in 0..PUSHES {
             bytes.push(i as u8);
         }
         bytes.truncate(100);

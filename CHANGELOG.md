@@ -2,6 +2,44 @@
 
 Earlier releases have no entries here; see the git tags `v0.1.0` to `v0.2.2`.
 
+## 0.4.1 (2026-12-02)
+
+### Security
+
+- Each key, seed and shared secret now reaches JavaScript as a single copy.
+  The wasm-bindgen getters already return a fresh `Uint8Array` that owns its
+  bytes, but the JS layer copied it again with `new Uint8Array(...)` and
+  dropped the first copy without zeroing it. Every secret was left twice in
+  the JavaScript heap, once where the caller could not zero it. The JS layer
+  now reads each getter once and returns its array as is, for
+  `generateKeyPair`, `encapsulate` and `decapsulate` at every parameter set.
+  Public values (keys, ciphertexts, signatures) take the same path.
+- This reduces the copies but is not a full guarantee: the JavaScript engine's
+  garbage collector and JIT may copy the bytes where no code can reach them.
+  Callers should still overwrite the returned arrays with `fill(0)`.
+
+Unchanged: the API, the key, ciphertext and signature formats, the outputs,
+and the Rust code.
+
+### Added
+
+- `tests/core.ts`, part of `npm test`: with fake bindings, every secret
+  returned must be the getter's own array, read once, at every parameter set.
+  It fails on 0.4.0.
+- `tests/memory.ts` also checks, on the real build, that each secret returned
+  owns its buffer rather than being a view of the module's memory, which the
+  JS layer now relies on.
+
+### Documentation
+
+- README and SECURITY.md say what the constant-time and proof claims rest on.
+  The crates use `ctutils`, not `subtle`, and constant time is not verified on
+  the final `.wasm`; a Known Limitations item says what `npm run test:timing`
+  can and cannot see. The README describes what the Kani proofs, the fuzz
+  targets and Miri cover.
+- They also say how many copies of a secret reach JavaScript, and that the
+  caller must still zero the one it receives.
+
 ## 0.4.0 (2026-12-01)
 
 ### Security

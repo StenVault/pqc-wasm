@@ -4,14 +4,21 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.3.x   | Yes       |
+| 0.4.x   | Yes       |
+| 0.3.x   | No        |
 | 0.2.x   | No        |
 | 0.1.x   | No        |
 
-0.2.x reaches end of life with 0.3.0 and will get no further releases. It does
-not run the FIPS 203 input checks: it accepts ML-KEM public keys that fail the
-§7.2 modulus check and secret keys that fail the §7.3 hash check. Upgrading
-changes nothing for keys from a conforming key generation (see CHANGELOG.md).
+0.3.x reaches end of life with 0.4.0 and will get no further releases. It
+links `ml-kem` 0.2.3, which lacks the constant-time fixes of `ml-kem` 0.3.3
+and 0.3.4; it signs deterministically; and it leaves secrets in the module's
+memory after each call. Upgrading changes nothing for stored keys, but
+signatures now differ from one call to the next (see CHANGELOG.md).
+
+0.2.x reached end of life with 0.3.0. It does not run the FIPS 203 input
+checks: it accepts ML-KEM public keys that fail the §7.2 modulus check and
+secret keys that fail the §7.3 hash check. Upgrading changes nothing for keys
+from a conforming key generation (see CHANGELOG.md).
 
 ## Reporting a Vulnerability
 

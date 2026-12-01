@@ -2,6 +2,96 @@
 
 Earlier releases have no entries here; see the git tags `v0.1.0` to `v0.2.2`.
 
+## 0.4.0 (2026-12-01)
+
+### Security
+
+- `ml-kem` 0.2.3 → 0.3.4. The 0.2 line gets no more fixes. 0.3.3 removed a
+  secret-indexed table lookup from CBD sampling, and 0.3.4 makes the
+  conditional subtraction constant-time (through `module-lattice` 0.2.4) and
+  hardens zeroization and equality checks. None of these has an advisory.
+  `Cargo.toml` now requires `ml-kem >= 0.3.4`.
+- ML-DSA signing is hedged, the FIPS 204 default: every signature mixes in 32
+  fresh bytes from `crypto.getRandomValues`. Deterministic signing let an
+  attacker repeat the exact same computation, which helps fault attacks and
+  the averaging of side-channel traces. If the random source fails, `sign`
+  throws instead of trapping.
+- Secrets no longer stay in the module's memory, which JavaScript can read at
+  any time. A global allocator zeroes every heap block before freeing it, and
+  each operation then overwrites the stack it ran on: 64, 96, 256 and 384 KiB
+  for ML-KEM-768, ML-KEM-1024, ML-DSA-65 and ML-DSA-87. Before, freed input
+  copies, values handed to JavaScript, the crates' keys and the stack kept
+  secret keys, shared secrets and seeds after every operation. The allocator
+  is the crate's only `unsafe` code. The `Uint8Array`s returned to JavaScript
+  are the caller's to overwrite.
+
+### Changed
+
+- Two signatures of the same message now differ, and both verify. Callers
+  that compared signature bytes, or expected the same signature twice, must
+  verify instead. With `crypto.getRandomValues` pinned to zero, `sign` gives
+  the deterministic signature, byte-identical to 0.3.x; tests can rely on
+  that.
+- `decapsulate` throws `decapsulation key embeds a non-canonical encapsulation
+  key` for a secret key whose embedded public key is a non-canonical alias,
+  with its hash recomputed. 0.3.x returned the implicit-rejection secret (the
+  known difference noted under 0.3.0). Key generation never produces such a
+  key, and `ml-kem` 0.3 refuses to load one. The check runs after the hash
+  check, so every key rejected before keeps its error.
+- The JS glue calls only `globalThis.crypto.getRandomValues`, without the
+  `require('crypto')` fallback. Browsers and Node 19 or later have it; Node 18
+  and earlier, end of life since April 2025, do not.
+
+Unchanged:
+
+- The top-level functions, the key, ciphertext and signature formats, and the
+  other error messages.
+- For the same randomness, ML-KEM key generation, encapsulation and
+  decapsulation give the same bytes as 0.3.x.
+- The package still runs the FIPS 203 §7.2 and §7.3 checks itself, before
+  `ml-kem`, which now runs them too, so the errors do not depend on the crate.
+  Tests check that both accept and reject exactly the same keys.
+
+### Added
+
+- ML-KEM-1024 and ML-DSA-87 (security level 5), with the same input checks as
+  ML-KEM-768 and ML-DSA-65. Each parameter set is an object with the same
+  methods: `mlKem768` and `mlKem1024` (type `Kem`), `mlDsa65` and `mlDsa87`
+  (type `SignatureScheme`). A key works only with its own parameter set.
+- Every test runs at both levels: the FIPS 203 checks against
+  `@noble/post-quantum` (the full scan adds 399,840 ML-KEM-1024 variants),
+  liboqs interop, and Wycheproof vectors, now also ML-KEM-1024 (`3fa63dd`),
+  ML-DSA-65 and ML-DSA-87 (`7a32593`), copied byte for byte and checked by
+  sha256.
+- `tests/memory.ts`, part of `npm test`: after every operation it scans the
+  module's memory for keys, seeds and shared secrets, and checks that the
+  operation stayed within the stack it wipes.
+- `npm run test:timing`, a dudect-style timing test of decapsulation (valid
+  against invalid ciphertexts) and signing (fixed against random seeds). It is
+  not part of `npm test`: it takes about a minute and depends on the machine.
+- CI runs the allocator tests under Miri and audits the fuzz and proof
+  lockfiles. The fuzz targets and Kani proofs use the shipped crate versions,
+  and the proofs cover the level-5 sizes.
+
+### Build
+
+- The `.wasm` grows from about 90 KB to about 104 KB (38 KB gzip), for the
+  level-5 code.
+- In Node 24, ML-KEM-768 encapsulation takes about 140 µs instead of 80, and
+  decapsulation about 195 µs instead of 100. The cost comes from how
+  opt-level "s" compiles `ml-kem` 0.3: at opt-level 2 it runs about as fast as
+  before, in a module over 60% larger. The release profile stays at "s".
+  Signing takes about the same time, 4.5 to 5 ms.
+
+### Dependencies
+
+- One random-number stack: `getrandom` 0.4 and `rand_core` 0.10.
+- `sha3` 0.10 → 0.12, and `kem` 0.3.0-pre.0 → 0.3.0.
+- Dropped: `getrandom` 0.2, `rand_core` 0.6, `keccak` 0.1, `digest` 0.10,
+  `hybrid-array` 0.2, `block-buffer` 0.10, `crypto-common` 0.1,
+  `generic-array`, `cpufeatures` 0.2, `version_check` and `wasi`. The lockfile
+  holds one version of each crate.
+
 ## 0.3.1 (2026-11-30)
 
 ### Security

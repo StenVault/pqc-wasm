@@ -6,11 +6,14 @@
 //!
 //! Linux only; inert elsewhere via `#[cfg(kani)]`. Run: `cargo kani`.
 
-// ── ML-KEM-768 (FIPS 203) ─────────────────────────────────────────────────
+// ── ML-KEM (FIPS 203) ─────────────────────────────────────────────────────
 
 #[cfg(kani)]
 mod mlkem {
-    use ml_kem::{EncapsulationKey768, ExpandedDecapsulationKey, Key, MlKem768};
+    use ml_kem::{
+        EncapsulationKey1024, EncapsulationKey768, ExpandedDecapsulationKey, Key, MlKem1024,
+        MlKem768,
+    };
 
     // ── Size invariants ────────────────────────────────────────────────
     // If ml-kem changes a key or ciphertext size, the hardcoded length
@@ -21,7 +24,7 @@ mod mlkem {
     fn ek_encoded_size_is_1184() {
         assert!(
             core::mem::size_of::<Key<EncapsulationKey768>>() == 1184,
-            "EK encoded size diverged from wrapper constant — update ml_kem_768_encapsulate"
+            "EK encoded size diverged from wrapper constant — update KemLevel for MlKem768"
         );
     }
 
@@ -29,7 +32,7 @@ mod mlkem {
     fn dk_encoded_size_is_2400() {
         assert!(
             core::mem::size_of::<ExpandedDecapsulationKey<MlKem768>>() == 2400,
-            "DK encoded size diverged from wrapper constant — update ml_kem_768_decapsulate"
+            "DK encoded size diverged from wrapper constant — update KemLevel for MlKem768"
         );
     }
 
@@ -37,16 +40,40 @@ mod mlkem {
     fn ct_size_is_1088() {
         assert!(
             core::mem::size_of::<ml_kem::Ciphertext<MlKem768>>() == 1088,
-            "Ciphertext size diverged from wrapper constant — update ml_kem_768_decapsulate"
+            "Ciphertext size diverged from wrapper constant — update KemLevel for MlKem768"
+        );
+    }
+
+    #[kani::proof]
+    fn ek_1024_encoded_size_is_1568() {
+        assert!(
+            core::mem::size_of::<Key<EncapsulationKey1024>>() == 1568,
+            "EK encoded size diverged from wrapper constant — update KemLevel for MlKem1024"
+        );
+    }
+
+    #[kani::proof]
+    fn dk_1024_encoded_size_is_3168() {
+        assert!(
+            core::mem::size_of::<ExpandedDecapsulationKey<MlKem1024>>() == 3168,
+            "DK encoded size diverged from wrapper constant — update KemLevel for MlKem1024"
+        );
+    }
+
+    #[kani::proof]
+    fn ct_1024_size_is_1568() {
+        assert!(
+            core::mem::size_of::<ml_kem::Ciphertext<MlKem1024>>() == 1568,
+            "Ciphertext size diverged from wrapper constant — update KemLevel for MlKem1024"
         );
     }
 }
 
-// ── ML-DSA-65 (FIPS 204) ──────────────────────────────────────────────────
+// ── ML-DSA (FIPS 204) ─────────────────────────────────────────────────────
 
 #[cfg(kani)]
 mod mldsa {
-    use ml_dsa::{B32, EncodedVerifyingKey, MlDsa65, Signature};
+    use ml_dsa::{B32, EncodedVerifyingKey, MlDsa65, MlDsa87, Signature};
 
     // ── Size boundary proofs ───────────────────────────────────────────
     // Confirms one-byte-short inputs are rejected by try_from, aligning
@@ -67,6 +94,24 @@ mod mldsa {
         assert!(
             Signature::<MlDsa65>::try_from(&bytes[..]).is_err(),
             "3308-byte input must be rejected"
+        );
+    }
+
+    #[kani::proof]
+    fn vk_87_rejects_2591_bytes() {
+        let bytes = [0u8; 2591];
+        assert!(
+            EncodedVerifyingKey::<MlDsa87>::try_from(&bytes[..]).is_err(),
+            "2591-byte input must be rejected"
+        );
+    }
+
+    #[kani::proof]
+    fn sig_87_rejects_4626_bytes() {
+        let bytes = [0u8; 4626];
+        assert!(
+            Signature::<MlDsa87>::try_from(&bytes[..]).is_err(),
+            "4626-byte input must be rejected"
         );
     }
 

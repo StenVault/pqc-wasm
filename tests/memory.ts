@@ -12,7 +12,12 @@
 // Values the crates hold in other forms (decoded polynomials, NTT vectors) are
 // not searched for by value. Instead, every operation must keep its stack use
 // within the area its export wipes afterwards, which covers them whatever
-// their form. Copies on the JavaScript side are the caller's to manage.
+// their form.
+//
+// On the JavaScript side the core layer returns each getter's array as is
+// (tests/core.ts). That is safe only while the array is a standalone copy, not
+// a view of linear memory that a later call would overwrite, so every secret
+// returned must own its buffer. That one array is the caller's to zero.
 //
 // Run with: npx tsx tests/memory.ts
 
@@ -56,6 +61,13 @@ function expectWiped(operation: string, secrets: Record<string, Uint8Array>): vo
     .filter(([, at]) => at.length > 0)
   const where = left.map(([name, at]) => `${name} at ${at.map((a) => `0x${a.toString(16)}`).join(', ')}`).join('; ')
   check(left.length === 0, `${operation}: no copy of ${Object.keys(secrets).join(', ')} left in wasm memory${left.length ? ` — found ${where} (memory is ${wasmMemory.buffer.byteLength} bytes)` : ''}`)
+}
+
+function expectOwnBuffer(operation: string, name: string, bytes: Uint8Array): void {
+  check(
+    bytes.buffer !== wasmMemory.buffer && bytes.byteOffset === 0 && bytes.buffer.byteLength === bytes.length,
+    `${operation}: the ${name} returned owns its buffer, not a view of wasm memory`,
+  )
 }
 
 // The shadow stack is the first 1 MiB of linear memory (wasm-ld's stack-first
@@ -141,6 +153,13 @@ async function main(): Promise<void> {
       expectWiped(`${dsaScheme.name} sign`, signingSecrets(dsa.secretKey, noble))
 
       check(await dsaScheme.verify(message, signature, dsa.publicKey), `${dsaScheme.name}: the signature verifies (verify handles no secret)`)
+
+      if (round === 0) {
+        expectOwnBuffer(`${kemScheme.name} generateKeyPair`, 'secret key', kem.secretKey)
+        expectOwnBuffer(`${kemScheme.name} encapsulate`, 'shared secret', sent.sharedSecret)
+        expectOwnBuffer(`${kemScheme.name} decapsulate`, 'shared secret', received)
+        expectOwnBuffer(`${dsaScheme.name} generateKeyPair`, 'signing seed', dsa.secretKey)
+      }
     }
   }
 

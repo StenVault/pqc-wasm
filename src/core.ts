@@ -5,6 +5,11 @@
 //
 // This file is imported by index.browser.ts and index.node.ts, which each
 // provide their own ensurePqcInit() before delegating here.
+//
+// Each wasm-bindgen getter returns a new Uint8Array that owns a copy of the
+// bytes, and each read makes another copy. Read every getter once and return
+// its array as is: wrapping it again would leave a second copy of each secret
+// in the JavaScript heap, one the caller cannot zero.
 
 import type {
   KemKeyPair,
@@ -45,10 +50,7 @@ function kemBindings(name: KemName) {
 export function generateKemKeyPairCore(name: KemName): KemKeyPair {
   const kp = kemBindings(name).generate()
   try {
-    return {
-      publicKey: new Uint8Array(kp.encapsulation_key),
-      secretKey: new Uint8Array(kp.decapsulation_key),
-    }
+    return { publicKey: kp.encapsulation_key, secretKey: kp.decapsulation_key }
   } finally {
     kp.free()
   }
@@ -57,10 +59,7 @@ export function generateKemKeyPairCore(name: KemName): KemKeyPair {
 export function encapsulateCore(publicKey: Uint8Array, name: KemName): EncapsulateResult {
   const result = kemBindings(name).encapsulate(publicKey)
   try {
-    return {
-      ciphertext: new Uint8Array(result.ciphertext),
-      sharedSecret: new Uint8Array(result.shared_secret),
-    }
+    return { ciphertext: result.ciphertext, sharedSecret: result.shared_secret }
   } finally {
     result.free()
   }
@@ -70,7 +69,7 @@ export function decapsulateCore(ciphertext: Uint8Array, secretKey: Uint8Array, n
   // Rust API: (dk, ct) — we receive (ct, sk) from StenVault convention
   const result = kemBindings(name).decapsulate(secretKey, ciphertext)
   try {
-    return new Uint8Array(result.shared_secret)
+    return result.shared_secret
   } finally {
     result.free()
   }
@@ -91,10 +90,7 @@ function dsaBindings(name: SignatureName) {
 export function generateSignatureKeyPairCore(name: SignatureName): SignatureKeyPair {
   const kp = dsaBindings(name).generate()
   try {
-    return {
-      publicKey: new Uint8Array(kp.verifying_key),
-      secretKey: new Uint8Array(kp.signing_key),
-    }
+    return { publicKey: kp.verifying_key, secretKey: kp.signing_key }
   } finally {
     kp.free()
   }
@@ -102,7 +98,7 @@ export function generateSignatureKeyPairCore(name: SignatureName): SignatureKeyP
 
 export function signCore(message: Uint8Array, secretKey: Uint8Array, name: SignatureName): Uint8Array {
   // Rust API: (sk, msg) — we receive (msg, sk) from StenVault convention
-  return new Uint8Array(dsaBindings(name).sign(secretKey, message))
+  return dsaBindings(name).sign(secretKey, message)
 }
 
 export function verifyCore(message: Uint8Array, signature: Uint8Array, publicKey: Uint8Array, name: SignatureName): boolean {

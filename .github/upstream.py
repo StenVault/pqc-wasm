@@ -15,13 +15,13 @@ REVIEWED = {
     "ml-kem": ["0.3.4"],
     "ml-dsa": ["0.1.2"],
     "module-lattice": ["0.2.4"],
-    "ctutils": ["0.4.8"],
+    "ctutils": ["0.4.9"],
     "cmov": ["0.5.4"],
     "sha3": ["0.12.0"],
     "shake": ["0.1.0"],
     "keccak": ["0.2.2"],
     "zeroize": ["1.9.2"],
-    "getrandom": ["0.4.3"],
+    "getrandom": ["0.4.4"],
     "rand_core": ["0.10.1"],
 }
 
